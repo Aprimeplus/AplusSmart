@@ -34,6 +34,27 @@ def _resource_path(relative_path):
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
 
+
+def _num_clean(v):
+    """แปลงค่าตัวเลขที่อาจเป็นข้อความ ('1,500', '฿1,500.00', None) เป็น float (ผิดพลาด → 0)"""
+    try:
+        if v is None:
+            return 0.0
+        t = str(v).replace(",", "").replace("฿", "").replace(" ", "").strip()
+        if t in ("", "None", "nan", "NaN", "none"):
+            return 0.0
+        return float(t)
+    except Exception:
+        return 0.0
+
+
+def _ship_series(df):
+    """ค่าส่ง (ขาย) ต่อแถว — ไม่นับเป็นรายได้ใน GP / Markup (ตามที่ manager ระบุ: ค่ารถไม่เกี่ยวกับ GP)"""
+    if "ค่าส่ง (ขาย)" in df.columns:
+        return df["ค่าส่ง (ขาย)"].apply(_num_clean)
+    return pd.Series(0.0, index=df.index)
+
+
 class PatchedDateEntry(DateEntry):
     """แก้ปัญหา calendar ปิดตัวเองเมื่อกดปุ่มเลื่อนเดือน/ปี"""
     def _on_focus_out_cal(self, event):
@@ -452,7 +473,7 @@ class DashboardCostScreen(CTkFrame):
             # (PM ปรับสูตรใหม่ จากเดิมที่ไม่มีตัวคูณ 1.02) คนละสูตรกับ Markup Guide ที่หารด้วยทุน
             try:
                 if "ราคาขาย รวม" in export_df.columns and "ต้นทุนรวม (รวมย้าย)" in export_df.columns:
-                    sales = pd.to_numeric(export_df["ราคาขาย รวม"], errors='coerce').fillna(0)
+                    sales = pd.to_numeric(export_df["ราคาขาย รวม"], errors='coerce').fillna(0) - _ship_series(export_df)   # ไม่นับค่าส่งขาย
                     cost  = pd.to_numeric(export_df["ต้นทุนรวม (รวมย้าย)"], errors='coerce').fillna(0)
                     gm = ((sales - (cost * 1.02)) / sales.replace(0, float('nan')) * 100).round(2)
                     export_df["GP ขั้นต้น (%)"] = gm
@@ -1746,7 +1767,7 @@ class DashboardCostScreen(CTkFrame):
                 # คนละสูตรกับ Markup Guide (%) ที่หารด้วยต้นทุน — อันนี้หารด้วยยอดขาย ตามที่ PM ขอ
                 if dcol == "GP ขั้นต้น\n(%)":
                     try:
-                        sales = pd.to_numeric(row.get("ราคาขาย รวม", 0), errors='coerce') or 0
+                        sales = (pd.to_numeric(row.get("ราคาขาย รวม", 0), errors='coerce') or 0) - _num_clean(row.get("ค่าส่ง (ขาย)"))   # ไม่นับค่าส่งขาย
                         cost  = pd.to_numeric(row.get("ต้นทุนรวม (รวมย้าย)", 0), errors='coerce') or 0
                         if sales:
                             gm = (sales - (cost * 1.02)) / sales * 100
@@ -1860,7 +1881,7 @@ class DashboardCostScreen(CTkFrame):
                     # จะทำให้ค่าบิดเบือน (simple avg ≠ weighted avg)
                     if dcol == "Average of\nMarkup\nGuide (%)":
                         if "ราคาขาย รวม" in df.columns and "ต้นทุนรวม (รวมย้าย)" in df.columns:
-                            total_s = pd.to_numeric(df["ราคาขาย รวม"], errors='coerce').fillna(0).sum()
+                            total_s = pd.to_numeric(df["ราคาขาย รวม"], errors='coerce').fillna(0).sum() - _ship_series(df).sum()   # ไม่นับค่าส่งขาย
                             total_c = pd.to_numeric(df["ต้นทุนรวม (รวมย้าย)"], errors='coerce').fillna(0).sum()
                             if total_c != 0:
                                 markup_w = (total_s - total_c) / total_c * 100
@@ -1889,7 +1910,7 @@ class DashboardCostScreen(CTkFrame):
             try:
                 idx_gm = cidx("GP ขั้นต้น\n(%)")
                 if idx_gm >= 0 and "ราคาขาย รวม" in df.columns and "ต้นทุนรวม (รวมย้าย)" in df.columns:
-                    total_s_gm = pd.to_numeric(df["ราคาขาย รวม"], errors='coerce').fillna(0).sum()
+                    total_s_gm = pd.to_numeric(df["ราคาขาย รวม"], errors='coerce').fillna(0).sum() - _ship_series(df).sum()   # ไม่นับค่าส่งขาย
                     total_c_gm = pd.to_numeric(df["ต้นทุนรวม (รวมย้าย)"], errors='coerce').fillna(0).sum()
                     if total_s_gm != 0:
                         gm_w = (total_s_gm - (total_c_gm * 1.02)) / total_s_gm * 100

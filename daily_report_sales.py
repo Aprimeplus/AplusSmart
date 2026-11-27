@@ -5,7 +5,7 @@
 #
 # กติกาที่เป็น "ร่าง" ให้ PM ตรวจ/แก้ อยู่ในค่าคงที่ด้านล่าง (ต้นแบบอ้างเอกสาร DEV-SPEC-RISK-6911-001 ซึ่งไม่มีให้ — เดาจากภาพ):
 #   - ขอบเขต SO ในรายการ = เหมือนกระดานจัดซื้อ (Pending PU / PO In Progress / PO Sent ที่ยังไม่ผ่านวันส่ง, ซ่อนงานเปิดที่เลยกำหนดเกิน STALE_DAYS)
-#   - ยอดจอง (วันนี้ / MTD) = SO ที่ "บันทึก" ในช่วงวันที่ (timestamp) และผ่านการอนุมัติแล้ว ไม่รวมสถานะใน EXCLUDE_STATUSES
+#   - ยอดจอง (วันนี้ / MTD) = SO ที่ลงวันที่บิล (bill_date) ในช่วงวันที่ และผ่านการอนุมัติแล้ว ไม่รวมสถานะใน EXCLUDE_STATUSES
 #     (ยกเลิก / ถูกตีกลับ / รอ Sale Manager อนุมัติ / ร่าง) — ไม่ใช่ยอดวัดเป้า KPI ซึ่งหน้า Sale Revenue Report วัดจากใบจ่ายค่าคอม
 #   - รอบเดือน: เริ่มวันที่ CYCLE_START_DAY ของเดือน (26 = รอบ 26–25 ; ปีหน้าเดือนต่อเดือนให้ตั้งเป็น 1)
 #   - ยอดต่าง: ยอดที่ต้องชำระ เทียบกับ (สินค้า+บริการ+ขนส่ง) × 1.07 หรือ ×1.00 (กรณีไม่คิด VAT) คลาดเกิน 1 บาทถึงติดป้าย
@@ -18,7 +18,8 @@ import traceback
 import pandas as pd
 from customtkinter import (CTkFrame, CTkLabel, CTkButton, CTkFont, CTkOptionMenu)
 
-from custom_widgets import DateSelector
+import commission_cycle as cc
+import report_filter as rf
 from canvas_board import BoardCanvas, clean_text
 from daily_report_purchasing import _d_label, _severity, SEV, STALE_DAYS, UNASSIGNED
 
@@ -63,15 +64,32 @@ ORDER BY COALESCE(c.date_to_customer, c.delivery_date), c.so_number
 """
 
 # SO ที่บันทึกในช่วงวันที่ (ไม่รวมยกเลิก/ถูกตีกลับ) — ใช้ทั้ง "วันนี้" และ MTD
-_SQL_SOLD = """
+_SQL_SOLD_TEMPLATE = """
 SELECT DISTINCT ON (c.so_number) c.so_number, c.sale_key, COALESCE(c.sales_service_amount, 0) AS goods,
-       c.timestamp::date AS rec_date
+       __DATE__ AS rec_date, c.customer_name, c.status, COALESCE(c.difference_amount, 0) AS diff,
+       COALESCE(c.cutting_drilling_fee, 0) + COALESCE(c.other_service_fee, 0) AS service,
+       COALESCE(c.shipping_cost, 0) + COALESCE(c.relocation_cost, 0) AS ship,
+       COALESCE(c.total_payment_amount, 0) AS paid
 FROM commissions c
 WHERE c.is_active = 1
   AND c.status NOT IN (__EXCL__)
-  AND c.timestamp::date BETWEEN %(d1)s AND %(d2)s
+  AND __DATE__ BETWEEN %(d1)s AND %(d2)s
 ORDER BY c.so_number, c.id DESC
 """.replace("__EXCL__", _EXCL_SQL)
+
+# "กรองวันที่ตาม" ของหน้าฝ่ายขาย — ยอดสะสมรอบคอมใช้วันที่บิลเสมอ
+DATE_BASIS = {"วันเปิด SO": "c.bill_date::date",
+              "วันส่ง": "COALESCE(c.date_to_customer, c.delivery_date)",
+              "วันรับชำระ": "COALESCE(c.payment1_date, c.payment_date)"}
+_SQL_SOLD = _SQL_SOLD_TEMPLATE.replace("__DATE__", DATE_BASIS["วันเปิด SO"])
+
+
+def sold_between(engine, d1, d2, basis="วันเปิด SO"):
+    sold = pd.read_sql_query(_SQL_SOLD_TEMPLATE.replace("__DATE__", DATE_BASIS[basis]), engine,
+                             params={"d1": d1, "d2": d2})
+    sold["goods"] = pd.to_numeric(sold["goods"], errors="coerce").fillna(0.0)
+    sold["rec_date"] = pd.to_datetime(sold["rec_date"]).dt.date
+    return sold
 
 _SQL_TARGETS = "SELECT sale_key, sale_name, COALESCE(sales_target, 0) AS target FROM sales_users WHERE role = 'Sale' AND status = 'Active'"
 
@@ -83,6 +101,12 @@ def _cycle_start(rep):
         return rep.replace(day=CYCLE_START_DAY)
     prev = rep.replace(day=1) - timedelta(days=1)
     return prev.replace(day=min(CYCLE_START_DAY, 28))
+
+
+def cycle_start(engine, rep):
+    """วันเริ่มรอบที่ครอบวันที่รายงาน จากตาราง commission_cycle ; ไม่มีตาราง/ไม่มีรอบ = วิธีเดิม"""
+    cyc = cc.find_cycle(cc.load_cycles(engine), rep)
+    return cyc["start_date"] if cyc else _cycle_start(rep)
 
 
 def _fmt(x, dec=2):
@@ -129,7 +153,8 @@ def load_scope(engine, rep):
     stale = is_open & (raw["n"] < -STALE_DAYS)
     keep = (~stale) & (is_open | (raw["n"] >= 0))
     df = raw[keep].reset_index(drop=True)
-    df["reasons"] = df.apply(risk_reasons, axis=1)
+    # ไม่มี SO ในขอบเขต (เช่น เลือกวันที่ล่วงหน้า) → apply บนตารางว่างจะคืน DataFrame แล้ว error
+    df["reasons"] = df.apply(risk_reasons, axis=1) if not df.empty else pd.Series(dtype=object)
     df["level"] = df["reasons"].apply(
         lambda rs: "urgent" if any(RISK_LEVEL[c] == "urgent" for c, _ in rs) else ("watch" if rs else "normal"))
     return df, int(stale.sum())
@@ -139,6 +164,7 @@ class SalesDailyBoard(CTkFrame):
     def __init__(self, master, app_container, sale_key_filter=None, **kwargs):
         super().__init__(master, fg_color="#F3F4F6", **kwargs)
         self.app_container = app_container
+        self._acc_start = _cycle_start(date.today())          # load_data อ่านจากตารางรอบคอมทับ
         self.pg_engine = app_container.pg_engine
         self.locked_sale = sale_key_filter          # Sale ดูได้เฉพาะของตัวเอง
         self.df = pd.DataFrame()
@@ -146,12 +172,14 @@ class SalesDailyBoard(CTkFrame):
         self.mtd_df = pd.DataFrame()
         self.targets = pd.DataFrame()
         self._stale_hidden = 0
+        self.ref = date.today()                     # วันอ้างอิงของยอดสะสมรอบคอม
+        self.period_text = "วันนี้"
+        self.cycles, self.holidays = [], []
         self.chip = "all"
         self.sale_pick = None                      # เซลส์ที่คลิกจาก Scoreboard เพื่อกรองรายการ
-        self._auto_date = date.today()             # วันที่ที่ตั้งให้อัตโนมัติ (ใช้เลื่อนเป็นวันนี้เองเมื่อเปิดค้างข้ามวัน)
 
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)
 
         # ---------- header ----------
         head = CTkFrame(self, fg_color="white", corner_radius=10)
@@ -170,38 +198,45 @@ class SalesDailyBoard(CTkFrame):
         if self.locked_sale:
             self.sale_menu.configure(state="disabled")
         CTkLabel(head, text="เซลส์:", text_color="#6B7280").pack(side="right")
-        self.date_sel = DateSelector(head)
-        self.date_sel.pack(side="right", padx=(0, 14))
-        self.date_sel.set_date(date.today())
-        CTkLabel(head, text="วันที่รายงาน:", text_color="#6B7280").pack(side="right")
+        bar = CTkFrame(self, fg_color="white", corner_radius=10)
+        bar.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 6))
+        self.basis_var = tk.StringVar(value="วันเปิด SO")
+        basis = CTkFrame(bar, fg_color="transparent")
+        basis.pack(side="right", anchor="n", padx=12, pady=8)
+        CTkLabel(basis, text="กรองวันที่ตาม", text_color="#6B7280").pack(side="left", padx=(0, 6))
+        CTkOptionMenu(basis, variable=self.basis_var, values=list(DATE_BASIS), width=130,
+                      command=lambda _v: self.load_data()).pack(side="left")
+        self.filter = rf.FilterBar(bar, self.pg_engine, on_change=self.load_data)
+        self.filter.pack(side="left", fill="x", expand=True, padx=12, pady=8)
 
         self.board = BoardCanvas(self, bg="#F3F4F6", on_resize=self.render)
-        self.board.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 4))
+        self.board.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 4))
 
         self.note_lbl = CTkLabel(self, text="", font=CTkFont(size=11), text_color="#6B7280", anchor="w")
-        self.note_lbl.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 8))
+        self.note_lbl.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 8))
 
         self.after(150, self.load_data)
         self._schedule_refresh()
 
     # ------------------------------------------------------------------ data
     def _report_date(self):
-        s = self.date_sel.get_date()
-        try:
-            return datetime.strptime(s, "%Y-%m-%d").date() if s else date.today()
-        except Exception:
-            return date.today()
+        return self.ref
 
     def load_data(self, silent=False):
         try:
-            rep = self._report_date()
-            self.df, self._stale_hidden = load_scope(self.pg_engine, rep)
+            today = date.today()
+            d1, d2 = self.filter.get_range()
+            rep = min(d2, today) if d1 <= today else d2
+            self.ref = rep
+            self.period_text = rf.period_label(d1, d2)
+            self.df, self._stale_hidden = load_scope(self.pg_engine, today)      # "ณ ตอนนี้" ไม่ขึ้นกับตัวกรอง
 
-            sold = pd.read_sql_query(_SQL_SOLD, self.pg_engine, params={"d1": _cycle_start(rep), "d2": rep})
-            sold["goods"] = pd.to_numeric(sold["goods"], errors="coerce").fillna(0.0)
-            sold["rec_date"] = pd.to_datetime(sold["rec_date"]).dt.date
-            self.mtd_df = sold
-            self.today_df = sold[sold["rec_date"] == rep]
+            self.cycles = self.filter.cycles = cc.load_cycles(self.pg_engine)
+            hol = pd.read_sql_query("SELECT holiday_date FROM company_holidays", self.pg_engine)
+            self.holidays = [pd.Timestamp(x).date() for x in hol["holiday_date"]]
+            self._acc_start = cycle_start(self.pg_engine, rep)
+            self.mtd_df = sold_between(self.pg_engine, self._acc_start, rep)
+            self.today_df = sold_between(self.pg_engine, d1, d2, self.basis_var.get())   # ยอด "ตามช่วง"
             self.targets = pd.read_sql_query(_SQL_TARGETS, self.pg_engine)
 
             sales = sorted({s for s in self.df["sale_key"].dropna()} | set(self.today_df["sale_key"].dropna()))
@@ -230,6 +265,24 @@ class SalesDailyBoard(CTkFrame):
         s = self._active_sale()
         return self.df if (s is None or self.df.empty) else self.df[self.df["sale_key"] == s]
 
+    def _range_info(self):
+        d1, d2 = self.filter.get_range()
+        s = self._active_sale()
+        t = self.targets
+        if s is None:
+            return rf.range_info(self.cycles, d1, d2, self.holidays, t["target"].sum() if len(t) else 0)
+        personal = float(t.loc[t["sale_key"] == s, "target"].sum()) if len(t) else 0.0
+        own = [dict(c, company_target=None) for c in self.cycles]
+        info = rf.range_info(own, d1, d2, self.holidays, personal)
+        info["source"] = info["source"].replace("ผลรวมเป้ารายคน", f"เป้าส่วนตัว {s}")
+        return info
+
+    def _summary(self):
+        s = self._active_sale()
+        pick = lambda x: x if (s is None or x.empty) else x[x["sale_key"] == s]
+        span = f"{self._acc_start.strftime('%d/%m')}–{self.ref.strftime('%d/%m')}"
+        return rf.summary_table(pick(self.mtd_df), pick(self.today_df), f"สะสมรอบคอม ({span})", self.period_text)
+
     # ---------------------------------------------------------------- render
     def render(self):
         bc = self.board
@@ -238,12 +291,15 @@ class SalesDailyBoard(CTkFrame):
         W = bc.width
         M = S(10)
         y = M
+        if self.cycles or len(self.targets):
+            self.filter.set_info(self._range_info())
+        y = self._draw_summary(M, y, W - 2 * M) + S(10)
         y = self._draw_scoreboard(M, y, W - 2 * M) + S(10)
         y = self._draw_money(M, y, W - 2 * M) + S(10)
         y = self._draw_list(M, y, W - 2 * M)
         bc.set_height(y + M)
         rep = self._report_date()
-        txt = f"รายงาน ณ {rep.day:02d}/{rep.month:02d}/{rep.year + 543} · รอบสะสมเริ่ม {_cycle_start(rep).strftime('%d/%m')}"
+        txt = f"รายงาน ณ {rep.day:02d}/{rep.month:02d}/{rep.year + 543} · รอบสะสมเริ่ม {self._acc_start.strftime('%d/%m')}"
         if self._stale_hidden:
             txt += f"  |  ไม่แสดงงานเปิดที่เลยกำหนดเกิน {STALE_DAYS} วัน {self._stale_hidden} รายการ"
         self.note_lbl.configure(text=txt)
@@ -260,12 +316,45 @@ class SalesDailyBoard(CTkFrame):
             bc.text(x + w - S(16), y + S(16), hint, size=9, fill="#6B7280", anchor="ne")
         return y + S(46)
 
+    # ---------- 0) สรุปยอดแบบ Excel ----------
+    def _draw_summary(self, x, y, w):
+        bc = self.board
+        S = bc.S
+        bg = self._card_bg(x, y, w)
+        cy = self._card_header(x, y, w, "สรุปยอด", f"ตามช่วง · กรองตาม{self.basis_var.get()} (แถวสะสมใช้วันเปิด SO)")
+        if self.mtd_df.columns.empty:
+            bc.set_rrect(bg, x, y, x + w, cy + S(30), r=S(12))
+            return cy + S(30)
+        table = self._summary()
+        inner_x, inner_w = x + S(16), w - S(32)
+        first = inner_w * 0.17
+        cw = (inner_w - first) / len(rf.SUMMARY_COLUMNS)
+        hy = cy
+        for i, head in enumerate(rf.SUMMARY_COLUMNS):
+            _, bb = bc.text(inner_x + first + cw * (i + 1) - S(6), cy, head.replace(" (", "\n("), size=9,
+                            fill="#6B7280", anchor="ne")
+            hy = max(hy, bb[3])
+        cy = hy + S(8)
+        bc.line(inner_x, cy - S(4), inner_x + inner_w, cy - S(4))
+        for row in table.itertuples(index=False):
+            _, label_bb = bc.text(inner_x, cy + S(4), row[0], size=10, bold=True, width=first - S(6))
+            for i, val in enumerate(row[1:]):
+                text = f"{int(val)}" if rf.SUMMARY_COLUMNS[i] == "จำนวนบิล" else _fmt(val)
+                bc.text(inner_x + first + cw * (i + 1) - S(6), cy + S(4), text, size=11, anchor="ne")
+            cy = max(cy + S(34), label_bb[3] + S(10))       # จอแคบชื่อแถวขึ้น 2 บรรทัด
+            bc.line(inner_x, cy - S(4), inner_x + inner_w, cy - S(4), fill="#F3F4F6")
+        bc.text(inner_x, cy + S(2), "รวมทั้งบิล = (ค่าสินค้า + ค่าส่ง/ตัด/เจาะ) × 1.07 · ชำระแล้ว/ค้างชำระ คือสถานะปัจจุบันของบิลในแถวนั้น",
+                size=9, fill="#6B7280")
+        bottom = cy + S(28)
+        bc.set_rrect(bg, x, y, x + w, bottom, r=S(12))
+        return bottom
+
     # ---------- 1) scoreboard ----------
     def _draw_scoreboard(self, x, y, w):
         bc = self.board
         S = bc.S
         bg = self._card_bg(x, y, w)
-        cy = self._card_header(x, y, w, "Scoreboard เซลส์ · วันนี้ & รอบเดือน", "เรียงตามยอดวันนี้ · คลิกชื่อเพื่อกรองรายการ SO ด้านล่าง")
+        cy = self._card_header(x, y, w, f"Scoreboard เซลส์ · {self.period_text} & รอบคอม", f"เรียงตามยอด{self.period_text} · คลิกชื่อเพื่อกรองรายการ SO ด้านล่าง")
         sales = set(self.today_df["sale_key"].dropna()) | set(self.df["sale_key"].dropna())
         if self.locked_sale:
             sales = {self.locked_sale}
@@ -291,7 +380,7 @@ class SalesDailyBoard(CTkFrame):
         for wt in weights:
             cols.append((inner_x + inner_w * acc / tot, inner_x + inner_w * (acc + wt) / tot))
             acc += wt
-        heads = ["เซลส์", "SO วันนี้", "ยอดวันนี้", "เฉลี่ย/บิล", "ยอดจอง MTD", "% เป้าเดือน", "ค้างชำระ", "SO ติดจัดซื้อ"]
+        heads = ["เซลส์", f"SO {self.period_text}", f"ยอด{self.period_text}", "เฉลี่ย/บิล", "ยอดจอง MTD", "% เป้าเดือน", "ค้างชำระ", "SO ติดจัดซื้อ"]
         for i, h in enumerate(heads):
             if i in (0, 5):
                 bc.text(cols[i][0] + S(6), cy, h, size=10, fill="#6B7280")
@@ -329,7 +418,7 @@ class SalesDailyBoard(CTkFrame):
             cy += rh
             bc.line(inner_x, cy - S(4), inner_x + inner_w, cy - S(4), fill="#F3F4F6")
         _, bb = bc.text(inner_x, cy + S(2),
-                        f"ยอดจอง = SO ที่บันทึกและผ่านการอนุมัติแล้ว (ไม่รวมยกเลิก/ถูกตีกลับ/รออนุมัติ) นับตั้งแต่ {_cycle_start(self._report_date()).strftime('%d/%m')} · "
+                        f"ยอดจอง = SO ที่บันทึกและผ่านการอนุมัติแล้ว (ไม่รวมยกเลิก/ถูกตีกลับ/รออนุมัติ) นับตั้งแต่ {self._acc_start.strftime('%d/%m')} · "
                         "% เป้าเดือน = ยอดจอง MTD ÷ เป้าของเซลส์ · ไม่ใช่ยอดวัดเป้า KPI (ดูที่ Sale Revenue Report ซึ่งวัดจากใบจ่ายค่าคอม)",
                         size=9, fill="#6B7280", width=inner_w)
         bottom = bb[3] + S(12)
@@ -525,10 +614,12 @@ class SalesDailyBoard(CTkFrame):
     def export_excel(self):
         base = self._list_base()
         shown, _ = self._chips_and_filter(base) if len(base) else (base, {})
-        if shown.empty:
+        if shown.empty and self.today_df.empty and self.mtd_df.empty:
             messagebox.showinfo("ไม่มีข้อมูล", "ไม่มีรายการให้ Export", parent=self)
             return
         lvname = {"urgent": "ด่วน", "watch": "เฝ้าระวัง", "normal": "ปกติ"}
+        if shown.empty:
+            shown = self.df.iloc[0:0]
         out = pd.DataFrame({
             "เลขที่ SO": shown["so_number"], "ระดับความเสี่ยง": shown["level"].map(lvname),
             "เหตุ": shown["reasons"].apply(lambda rs: " | ".join(f"{c} {t}" for c, t in rs)),
@@ -544,7 +635,23 @@ class SalesDailyBoard(CTkFrame):
                                             initialfile=f"รายงานฝ่ายขาย_{rep.strftime('%Y%m%d')}.xlsx", parent=self)
         if path:
             try:
-                out.to_excel(path, index=False)
+                s = self._active_sale()
+                period = self.today_df if s is None else self.today_df[self.today_df["sale_key"] == s]
+                detail = pd.DataFrame({
+                    self.basis_var.get(): period["rec_date"].apply(rf.th_date), "เลขที่ SO": period["so_number"],
+                    "ลูกค้า": period["customer_name"], "เซลส์": period["sale_key"], "ยอดสินค้า": period["goods"],
+                    "ค่าบริการตัด/เจาะ": period["service"], "ค่าขนส่ง": period["ship"], "ชำระแล้ว": period["paid"],
+                })
+                with pd.ExcelWriter(path, engine="openpyxl") as xw:
+                    self._summary().to_excel(xw, index=False, sheet_name="สรุปยอด")
+                    detail.to_excel(xw, index=False, sheet_name="SO ตามช่วง")
+                    out.to_excel(xw, index=False, sheet_name="รายการ SO ณ ตอนนี้")
+                    for ws in xw.sheets.values():
+                        for col in ws.columns:
+                            ws.column_dimensions[col[0].column_letter].width = 22
+                            for cell in col[1:]:
+                                if isinstance(cell.value, float):
+                                    cell.number_format = "#,##0.00"
                 messagebox.showinfo("สำเร็จ", f"บันทึกไฟล์แล้ว:\n{path}", parent=self)
             except Exception as e:
                 messagebox.showerror("Error", f"บันทึกไฟล์ไม่สำเร็จ: {e}", parent=self)
@@ -561,9 +668,7 @@ class SalesDailyBoard(CTkFrame):
             if not self.winfo_exists():
                 return
             if self.winfo_ismapped():
-                if self._report_date() == self._auto_date and date.today() != self._auto_date:
-                    self.date_sel.set_date(date.today())      # เปิดค้างข้ามวัน → เลื่อนเป็นวันนี้เอง (ถ้าผู้ใช้ไม่ได้เลือกวันอื่นไว้)
-                    self._auto_date = date.today()
+                self.filter.roll_over()                   # เปิดค้างข้ามวัน → เลื่อนช่วงของปุ่มด่วนเอง
                 self.load_data(silent=True)
             self._schedule_refresh()
         except Exception:

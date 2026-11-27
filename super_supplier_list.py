@@ -1206,6 +1206,11 @@ def _apply_ttk_style():
            background=[("selected", "#BFDBFE")],
            foreground=[("selected", CLR["navy"])])
 
+def sw_digits(text: str) -> str:
+    """เก็บเฉพาะตัวเลข 0-9 จากข้อความที่ผู้ใช้พิมพ์/วาง (คำว่า SW ถูกล็อกไว้หน้าช่องแล้ว)"""
+    return "".join(ch for ch in (text or "") if ch in "0123456789")
+
+
 # =============================================================================
 #  CONVERT SN → SW  POPUP
 # =============================================================================
@@ -1217,7 +1222,7 @@ class ConvertToSWPopup(CTkToplevel):
         self.on_success   = on_success
         self.current_user = current_user
         self.title("Convert SN → SW Official ID")
-        _place_popup(self, 500, 460)
+        _place_popup(self, 500, 540)      # สูงพอให้ปุ่มด้านล่างไม่โดนตัด
         self.resizable(False, False)
         self.grid_columnconfigure(0, weight=1)
         F = CTkFont
@@ -1246,10 +1251,18 @@ class ConvertToSWPopup(CTkToplevel):
         CTkLabel(self, text="Express Official ID  (SW รหัสทางการ)",
                  font=F(size=13, weight="bold")).grid(
             row=2, column=0, padx=20, pady=(16, 4), sticky="w")
-        self._sw_entry = CTkEntry(self, placeholder_text="เช่น SW690123",
+        # ล็อกคำนำหน้า "SW" ไว้ ให้ผู้ใช้พิมพ์เฉพาะตัวเลข (กี่หลักก็ได้)
+        sw_row = CTkFrame(self, fg_color="transparent")
+        sw_row.grid(row=3, column=0, padx=20, sticky="ew")
+        sw_row.grid_columnconfigure(1, weight=1)
+        CTkLabel(sw_row, text="SW", width=52, height=38, corner_radius=6,
+                 fg_color=CLR["navy"], text_color=CLR["white"],
+                 font=F(size=15, weight="bold")).grid(row=0, column=0, padx=(0, 6))
+        self._sw_entry = CTkEntry(sw_row, placeholder_text="พิมพ์เฉพาะตัวเลข เช่น 524",
                                   font=F(size=14), height=38)
-        self._sw_entry.grid(row=3, column=0, padx=20, sticky="ew")
+        self._sw_entry.grid(row=0, column=1, sticky="ew")
         self._sw_entry.bind("<KeyRelease>", self._validate)
+        self._sw_entry.bind("<<Paste>>", lambda e: self.after(10, self._validate))
 
         self._val_lbl = CTkLabel(self, text="", font=F(size=12), anchor="w")
         self._val_lbl.grid(row=4, column=0, padx=20, pady=(4, 0), sticky="w")
@@ -1273,17 +1286,21 @@ class ConvertToSWPopup(CTkToplevel):
         self.transient(master)
         self.grab_set()
 
+    def _sw_code(self) -> str:
+        """รหัสเต็มจากช่องตัวเลข ('' ถ้ายังไม่ได้พิมพ์)"""
+        digits = sw_digits(self._sw_entry.get())
+        return f"SW{digits}" if digits else ""
+
     def _validate(self, _=None):
-        import re
-        val = self._sw_entry.get().strip()
+        raw = self._sw_entry.get()
+        digits = sw_digits(raw)
+        if raw != digits:                       # ตัดตัวอักษร/เว้นวรรค/คำว่า SW ที่พิมพ์หรือวางมาออก
+            self._sw_entry.delete(0, "end")
+            if digits:
+                self._sw_entry.insert(0, digits)
+        val = self._sw_code()
         if not val:
             self._val_lbl.configure(text="", text_color=CLR["gray"])
-            self._ok_btn.configure(state="disabled")
-            return
-        if not re.match(r'^SW\d{6}$', val):
-            self._val_lbl.configure(
-                text="✗  รูปแบบไม่ถูกต้อง — ต้องเป็น SW + 6 หลัก เช่น SW690123",
-                text_color=CLR["red"])
             self._ok_btn.configure(state="disabled")
             return
         if db_check_sw_duplicate(val, exclude_id=self.sup.get("id", 0)):
@@ -1293,12 +1310,15 @@ class ConvertToSWPopup(CTkToplevel):
             self._ok_btn.configure(state="disabled")
             return
         self._val_lbl.configure(
-            text="✓  รูปแบบถูกต้อง และไม่ซ้ำในระบบ",
+            text=f"✓  รหัสที่จะบันทึก: {val} — ไม่ซ้ำในระบบ",
             text_color=CLR["green"])
         self._ok_btn.configure(state="normal")
 
     def _do_convert(self):
-        new_id = self._sw_entry.get().strip()
+        new_id = self._sw_code()
+        if not new_id or db_check_sw_duplicate(new_id, exclude_id=self.sup.get("id", 0)):
+            self._validate()
+            return
         note   = self._note.get("1.0", "end").strip()
         old_id = self.sup["supplier_id"]
         # อัปเดต dict แล้วบันทึก DB

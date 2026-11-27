@@ -131,10 +131,10 @@ def apply_project_lot_reserve_split(calculated_commission, comm_df, lot_commissi
     return pay_now, reserve, True, commission_project
 
 
-# ตั้งแต่รอบค่าคอม ธ.ค. 2569 (ค.ศ. 2026-12) เป็นต้นไป ส่วนเกินค่าส่ง/ค่าย้าย (ต้นทุน > ที่เก็บลูกค้า) และค่าตัด/เจาะ
+# ตั้งแต่รอบค่าคอม พ.ย. 2569 (ค.ศ. 2026-11) เป็นต้นไป ส่วนเกินค่าส่ง/ค่าย้าย (ต้นทุน > ที่เก็บลูกค้า) และค่าตัด/เจาะ
 # (PO > SO) ถูกหักที่ "ยอดขาย" แทนการหักที่กำไร ตามมติกรรมการ — เดิมหักกำไรทำให้ Margin ลดแต่ Plan B ที่คิดค่าคอม
 # จากยอดขายยังได้ค่าคอมเต็ม กำไรสุทธิเท่าเดิมทั้ง 2 วิธี แต่ยอดขาย (ตัวหาร Margin / ฐานค่าคอม / ยอดนับเป้า KPI) ลดลง
-EXCESS_FROM_SALES_START = (2026, 12)  # (ปี ค.ศ., เดือน)
+EXCESS_FROM_SALES_START = (2026, 11)  # (ปี ค.ศ., เดือน) — เริ่มใช้ตั้งแต่รอบ พ.ย. 2569 (รอบนี้ยังไม่มีการจ่ายค่าคอม)
 
 
 def excess_deducts_from_sales(period):
@@ -155,7 +155,7 @@ _EXCESS_LABELS = {
 
 
 def _excess_cols(src_df):
-    """คอลัมน์แสดงวิธีคิดใหม่ (หักที่ยอดขาย) — มีเฉพาะรอบที่ใช้กฎใหม่ (ตั้งแต่ ธ.ค. 2026)"""
+    """คอลัมน์แสดงวิธีคิดใหม่ (หักที่ยอดขาย) — มีเฉพาะรอบที่ใช้กฎใหม่ (ตั้งแต่ พ.ย. 2026)"""
     return [c for c in _EXCESS_SRC_COLS if c in src_df.columns]
 
 
@@ -172,7 +172,7 @@ def _place_excess_cols(bd_df, sales_label):
 
 def _excess_debug_rows(df, label_key, label_val):
     """แถวอธิบายในหน้า "ขั้นตอนการคำนวณ": ยอดขายก่อนหัก → ส่วนเกินที่หัก → (ยอดขายหลังหักคือบรรทัดยอดขายรวมที่ตามมา)
-    มีเฉพาะรอบที่ใช้กฎใหม่ (ตั้งแต่ ธ.ค. 2026)"""
+    มีเฉพาะรอบที่ใช้กฎใหม่ (ตั้งแต่ พ.ย. 2026)"""
     if 'sales_before_excess' not in df.columns or 'excess_deducted_from_sales' not in df.columns:
         return []
     before = float(pd.to_numeric(df['sales_before_excess'], errors='coerce').fillna(0).sum())
@@ -189,7 +189,7 @@ def calculate_monthly_commission(plan_name, comm_df, sales_target=0, operating_f
     """
     Calculates the monthly commission based on the specified plan.
     (Updated: Correct Mapping for Relocation Cost from Delivery Note)
-    period = (ปี ค.ศ., เดือน) ของรอบค่าคอม ใช้ตัดสินว่าส่วนเกินค่าส่ง/ค่าตัดหักที่ยอดขาย (ตั้งแต่ ธ.ค. 2026) หรือหักกำไร (เดิม)
+    period = (ปี ค.ศ., เดือน) ของรอบค่าคอม ใช้ตัดสินว่าส่วนเกินค่าส่ง/ค่าตัดหักที่ยอดขาย (ตั้งแต่ พ.ย. 2026) หรือหักกำไร (เดิม)
     """
     total_brokerage_fee = 0.0
     excess_from_sales = excess_deducts_from_sales(period)
@@ -495,7 +495,7 @@ def calculate_monthly_commission(plan_name, comm_df, sales_target=0, operating_f
             'excess_stock_shipping': 'sum',
             'excess_cutting': 'sum',          # ค่าตัด/เจาะ excess
             'is_project_lot': 'max',          # ถ้ามีแถวไหนใน po_number กลุ่มนี้เป็น Lot ให้ทั้งกลุ่มเป็น Lot
-            'sales_before_excess': 'sum',     # วิธีคิดใหม่ (หักที่ยอดขาย) — มีเฉพาะรอบ ธ.ค. 2026 เป็นต้นไป
+            'sales_before_excess': 'sum',     # วิธีคิดใหม่ (หักที่ยอดขาย) — มีเฉพาะรอบ พ.ย. 2026 เป็นต้นไป
             'excess_deducted_from_sales': 'sum',
         }
 

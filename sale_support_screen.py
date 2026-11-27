@@ -553,7 +553,7 @@ class SOShortnoteSearchDialog(CTkToplevel):
                 f"ยอดขาย(ก่อนVat) : {sales_amount}\n"
                 f"ค่าส่ง(ก่อนVat)  : {shipping_cost}\n"
                 f"ค่าย้าย(ก่อนVat) : {relocation_cost}\n"
-                f"ค่าตัด(ก่อนVat) : {cutting_fee}\n"
+                f"ค่าตัด/เจาะ(ก่อนVat) : {cutting_fee}\n"
                 f"ยอดชำระ(รวม Vat) : {payment_display}\n"
                 f"ค่าธรรมเนียมบัตรเครดิต : {credit_card_fee}\n"
                 f"ค่าธรรมเนียมโอน : {transfer_fee}\n"

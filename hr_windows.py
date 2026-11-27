@@ -2994,7 +2994,7 @@ class CalculationDetailViewer(CTkToplevel):
         except Exception:
             pass   # ถ้า DB ใช้งานไม่ได้ → ใช้ค่า default ที่มีอยู่
 
-        # 1.6 วิธีคิดใหม่ (ตั้งแต่ ธ.ค. 2026): ส่วนเกินค่าส่ง/ค่าตัดหักที่ "ยอดขาย" — โชว์ยอดก่อนหัก/ส่วนที่หัก/ยอดหลังหัก
+        # 1.6 วิธีคิดใหม่ (ตั้งแต่ พ.ย. 2026): ส่วนเกินค่าส่ง/ค่าตัดหักที่ "ยอดขาย" — โชว์ยอดก่อนหัก/ส่วนที่หัก/ยอดหลังหัก
         _before_col = next((c for c in ('ยอดขายก่อนหัก', 'sales_before_excess') if c in df_display.columns), None)
         _excess_col = next((c for c in ('หักส่วนเกินค่าส่ง/ค่าตัด (จากยอดขาย)', 'excess_deducted_from_sales')
                             if c in df_display.columns), None)

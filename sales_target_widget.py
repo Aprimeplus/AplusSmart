@@ -37,7 +37,7 @@ import qt_conversion as qcv
 
 
 def _payout_new_rule_sql():
-    """เงื่อนไข SQL (alias pl = commission_payout_logs): ใบจ่ายรอบ ธ.ค. 2569 เป็นต้นไปใช้ยอดขายหลังหักส่วนเกินค่าส่ง/ค่าตัด
+    """เงื่อนไข SQL (alias pl = commission_payout_logs): ใบจ่ายรอบ พ.ย. 2569 เป็นต้นไปใช้ยอดขายหลังหักส่วนเกินค่าส่ง/ค่าตัด
     ให้ยอดขาย / GP% / สัดส่วน Normal-Below ในแดชบอร์ดอยู่บนฐานเดียวกัน (รอบเก่ายังใช้ยอดจากตาราง SO เหมือนเดิม)"""
     import business_logic
     y, m = business_logic.EXCESS_FROM_SALES_START
@@ -2341,7 +2341,7 @@ class SalesTargetWidget(CTkFrame):
     def _export_sales_target_excel(self):
         """Export สรุปยอดขาย vs เป้าหมาย เป็น Excel — แยกคอลัมน์ตามเดือนในช่วงที่เลือก (จากรอบ-ถึงรอบ)
         พร้อมคอลัมน์สรุปรวมทั้งช่วงท้ายตาราง (เป้าหมาย/ยอดขายจริง/%/ส่วนต่าง)
-        ตามที่ PM ขอ: ไม่เอา Sale Center (CT) และไม่เอาคอลัมน์ Margin เป้า/Avg Margin จริง/ยอดขาย Normal/Below T
+        รวม Sale Center (CT) เป็นแถวแยก (ไม่มีเป้า) และนับในรวมทีมให้ตรงกับกราฟ · ตามที่ PM ขอ: ไม่เอาคอลัมน์ Margin เป้า/Avg Margin จริง/ยอดขาย Normal/Below T
         """
         import calendar
 
@@ -2366,7 +2366,6 @@ class SalesTargetWidget(CTkFrame):
 
         def _grouped(df):
             df2 = df[~df['sale_key'].isin(EXCLUDE)].copy()
-            df2 = df2[df2['sale_key'] != self.SALE_CENTER_KEY]   # ไม่เอา Sale Center (CT)
             df2['_group'] = df2.apply(
                 lambda r: MERGE[r['sale_key']][0] if r['sale_key'] in MERGE else r['sale_name'], axis=1)
             df2 = self._merge_inactive_group(df2, bucket_label=inactive_bucket)
@@ -2399,7 +2398,9 @@ class SalesTargetWidget(CTkFrame):
                 group_order.append(name)
 
         total_by_group = {name: sum(per_month_sales[name].values()) for name in group_order}
-        group_order.sort(key=lambda n: total_by_group.get(n, 0.0), reverse=True)
+        # เรียงเหมือนกราฟ: เซลส์ตามยอดมากไปน้อย → Sale Center → All Inactive
+        group_order.sort(key=lambda n: (2 if n == inactive_bucket else 1 if n == self.SALE_CENTER_KEY else 0,
+                                        -total_by_group.get(n, 0.0)))
 
         m_names = [f"{self.THAI_MONTHS[mm - 1]} {yy + 543}" for (yy, mm) in months]
 
@@ -2410,10 +2411,11 @@ class SalesTargetWidget(CTkFrame):
                 row[label] = per_month_sales[name].get((yy, mm), 0.0)
             target = target_by_group.get(name, 0.0)
             sales = total_by_group.get(name, 0.0)
-            row["เป้าหมาย (บาท)"] = target
+            is_sc = name == self.SALE_CENTER_KEY   # ยอดบริษัท ไม่มีเป้า → เว้นว่างช่องเป้า/%/ส่วนต่าง
+            row["เป้าหมาย (บาท)"] = None if is_sc else target
             row["ยอดขายจริง (บาท)"] = sales
-            row["%"] = (sales / target * 100) if target > 0 else 0.0
-            row["ส่วนต่าง (บาท)"] = sales - target
+            row["%"] = None if is_sc else ((sales / target * 100) if target > 0 else 0.0)
+            row["ส่วนต่าง (บาท)"] = None if is_sc else sales - target
             export_rows.append(row)
 
         # แถวรวมทีม
