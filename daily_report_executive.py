@@ -214,6 +214,54 @@ def _format_sheet(ws):
     ws.auto_filter.ref = ws.dimensions
 
 
+# --------------------------------------------------------------------- ต้องให้ผู้บริหารเห็น (สเปกข้อ 5.1 / 7.1 ESC)
+ESC_DEAL_MIN = 500_000                       # ดีลใหญ่ที่มีความเสี่ยง (ยอดค่าสินค้าก่อน VAT)
+SALES_CODES = ("PY-01", "DQ-01")             # เหตุของฝ่ายขาย ; ที่เหลือ (DL-xx) เป็นของจัดซื้อ
+URGENT_CODES = ("DL-03", "DL-04")
+
+
+def team_counts(df):
+    """{ฝ่าย: (SO ด่วน, SO เฝ้าระวัง)} — ใบเดียวนับได้ทั้งสองฝ่ายถ้ามีเหตุของทั้งคู่"""
+    out = {}
+    for team, mine in (("ฝ่ายขาย", lambda c: c in SALES_CODES), ("ฝ่ายจัดซื้อ", lambda c: c not in SALES_CODES)):
+        urgent, watch = [], []
+        for so, reasons in zip(df.get("so_number", []), df.get("reasons", [])):
+            codes = [c for c, _ in reasons if mine(c)]
+            if any(c in URGENT_CODES for c in codes):
+                urgent.append(so)
+            elif codes:
+                watch.append(so)
+        out[team] = (urgent, watch)
+    return out
+
+
+def urgent_work_days(delivery, opened, today, holidays=()):
+    """ด่วนมาแล้วกี่วันทำงาน — เริ่มด่วนตั้งแต่ 1 วันก่อนวันส่ง (หรือวันเปิด SO ถ้าเปิดทีหลัง)"""
+    since = delivery - timedelta(days=1)
+    if opened is not None and not pd.isna(opened) and opened > since:
+        since = opened
+    if today <= since:
+        return 0
+    return len(working_days(since + timedelta(days=1), today, holidays))
+
+
+def escalations(df, opened, director_sos, today, holidays=()):
+    """รายการที่ถูกยกระดับ: [(เลข SO, [เหตุที่ยกระดับ])] เรียงจากเหตุมากและยอดมาก
+    ข้อ "ด่วนแล้วไม่มีใครรับทราบเกิน 4 ชม." ยังทำไม่ได้ (ระบบไม่มีการบันทึกรับทราบ)"""
+    why, value = {}, {}
+    for r in df.itertuples():
+        value[r.so_number] = float(r.goods)
+        if r.level == "urgent":
+            n = urgent_work_days(r.delivery, opened.get(r.so_number), today, holidays)
+            if n > 1:
+                why.setdefault(r.so_number, []).append(f"ด่วนติดต่อกัน {n} วันทำงาน")
+        if r.level != "normal" and r.goods >= ESC_DEAL_MIN:
+            why.setdefault(r.so_number, []).append(f"ดีล {r.goods:,.0f} มีความเสี่ยง")
+    for so in director_sos:
+        why.setdefault(so, []).append("รอผู้บริหารอนุมัติ PO")
+    return sorted(why.items(), key=lambda kv: (-len(kv[1]), -value.get(kv[0], 0.0), kv[0]))
+
+
 # ----------------------------------------------------------------------------- หน้าจอ
 class ExecutiveDailyBoard(CTkFrame):
     def __init__(self, master, app_container, **kwargs):
@@ -234,6 +282,7 @@ class ExecutiveDailyBoard(CTkFrame):
         self.ref = date.today()                 # วันอ้างอิงของรอบคอม/กราฟ
         self.period_text = "วันนี้"
         self.period_target = 0.0
+        self.esc, self.type_share = [], []
         self.cyc_start, self.cyc_end = cycle_bounds(date.today())
 
         self.grid_columnconfigure(0, weight=1)
@@ -382,6 +431,16 @@ class ExecutiveDailyBoard(CTkFrame):
                 frozen = {}
             self.gm = blend_gm(zip(gm["so_number"], gm["status"], gm["goods"], gm["cost"]), rate=self.comm_rate, frozen=frozen)
 
+            import so_overview
+            director = pd.read_sql_query(
+                "SELECT DISTINCT so_number FROM purchase_orders "
+                "WHERE status = 'Pending Approval' AND approval_status = 'Pending Director'", self.pg_engine)
+            info = so_overview.load_info(self.pg_engine, list(self.df["so_number"]))
+            self.esc = escalations(self.df, info["bill_date"].to_dict(), list(director["so_number"]), today, holidays)
+            types = so_overview.load_info(self.pg_engine, list(self.sold["so_number"]))["ptype"].to_dict()
+            share = self.sold.groupby(self.sold["so_number"].map(types).fillna(so_overview.UNKNOWN))["goods"].sum()
+            self.type_share = [(name, float(share[name])) for name in so_overview.TYPE_ORDER if name in share.index]
+
             c = pd.read_sql_query(_SQL_CASH, self.pg_engine, params={"d1": d1, "d2": rep})
             self.cash = {"p1": float(c["p1"].iloc[0] or 0), "p2": float(c["p2"].iloc[0] or 0), "n": int(c["n"].iloc[0] or 0)}
             self.cycle_lbl.configure(text=f"{start.day} {_TH[start.month]} – {end.day} {_TH[end.month]} {end.year + 543}")
@@ -408,6 +467,7 @@ class ExecutiveDailyBoard(CTkFrame):
         yl = self._draw_todo(M, y, left_w)
         yr = self._draw_status(rx, y, right_w)
         yr = self._draw_concentration(rx, yr + G, right_w)
+        yr = self._draw_types(rx, yr + G, right_w)
         y = max(yl, yr) + G
         yl = self._draw_chart(M, y, left_w, rep)
         yr = self._draw_by_sale(rx, y, right_w)
@@ -527,54 +587,106 @@ class ExecutiveDailyBoard(CTkFrame):
             ly += S(16)
         return y + h
 
-    # ---- ต้องทำวันนี้ ----
+    # ---- ต้องให้ผู้บริหารเห็น ----
+    def _open_team(self, team, level):
+        """level 0 = ด่วน, 1 = เฝ้าระวัง — ดึงข้อมูลล่าสุดก่อน ให้ตัวเลขบนหน้ากับรายการตรงกัน"""
+        self.load_data(silent=True)
+        rows = team_counts(self.df)[team][level]
+        title = f"{team} · {('ด่วน', 'เฝ้าระวัง')[level]}"
+        if not rows:
+            messagebox.showinfo(title, "ตอนนี้ไม่มีรายการแล้ว (อัปเดตตัวเลขบนหน้าจอให้แล้ว)", parent=self)
+            return
+        self._open_list(title, rows)
+
+    def _open_list(self, title, so_numbers):
+        import so_overview
+        if not so_numbers:
+            return
+        rows = so_overview.load_rows(self.pg_engine, so_numbers, date.today())
+        so_overview.SOTableWindow(self, self.app_container, open_df=rows, title=title)
+
+    def _open_detail(self, so_number):
+        import so_overview
+        so_overview.SODetailWindow(self, self.app_container, so_number)
+
     def _draw_todo(self, x, y, w):
         bc = self.board
         S = bc.S
-        df = self.df
         bg = self._card(x, y, w, 10)
-        bc.text(x + S(16), y + S(14), "ต้องทำวันนี้", size=14, bold=True)
-        todo = df[df["level"].isin(["urgent", "watch"])] if len(df) else df
-        n_u = int((todo["level"] == "urgent").sum()) if len(todo) else 0
-        n_w = int((todo["level"] == "watch").sum()) if len(todo) else 0
-        dq = df[df["dq_diff"].notna()] if len(df) else df
-        cx = x + w - S(16)
-        chips = []
-        if len(dq):
-            chips.append((f"ยอดต่างรอตรวจ {len(dq)} ใบ · {abs(dq['dq_diff']).sum():,.0f}", "#FEF3C7", "#92400E"))
-        chips.append((f"เฝ้าระวัง {n_w}", LEVEL_STYLE["watch"][1], LEVEL_STYLE["watch"][2]))
-        chips.append((f"ด่วน {n_u}", LEVEL_STYLE["urgent"][1], LEVEL_STYLE["urgent"][2]))
-        for txt, bgc, fg in chips:                           # วาดจากขวาไปซ้าย
-            wd, _h = bc.badge(cx, y + S(12), txt, bgc, fg, size=9, anchor="ne", padx=10, pady=3)
-            cx -= wd + S(6)
+        bc.text(x + S(16), y + S(14), "ต้องให้ผู้บริหารเห็น", size=14, bold=True)
+        bc.text(x + w - S(16), y + S(18), "คลิกตัวเลขเพื่อดูรายการ", size=9, fill="#6B7280", anchor="ne")
         cy = y + S(48)
-        bc.line(x + S(16), cy - S(6), x + w - S(16), cy - S(6))
-        if todo.empty:
-            bc.text(x + w / 2, cy + S(10), "ไม่มีรายการที่ต้องติดตามวันนี้ 🎉", size=10, fill="#9CA3AF", anchor="n")
-            cy += S(50)
-        order = {"urgent": 0, "watch": 1}
-        rows = todo.assign(_o=todo["level"].map(order)).sort_values(["_o", "delivery", "goods"], ascending=[True, True, False]).head(TODO_ROWS) \
-            if len(todo) else todo
-        for r in rows.itertuples():
-            lv = LEVEL_STYLE[r.level]
+        # ตัวเลขด่วน/เฝ้าระวัง แยกฝ่าย
+        half = (w - S(32) - S(10)) / 2
+        for i, (team, (urgent, watch)) in enumerate(team_counts(self.df).items()):
+            bx = x + S(16) + i * (half + S(10))
+            bc.rrect(bx, cy, bx + half, cy + S(48), r=S(10), fill="#F9FAFB", outline="#E5E7EB")
+            bc.text(bx + S(12), cy + S(14), team, size=11, bold=True)
+            right = bx + half - S(10)
+            for k, (level, label, rows, style) in enumerate(((1, "เฝ้าระวัง", watch, LEVEL_STYLE["watch"]),
+                                                             (0, "ด่วน", urgent, LEVEL_STYLE["urgent"]))):
+                tag = f"team_{i}_{k}"
+                wd, _h = bc.badge(right, cy + S(13), f"{label} {len(rows)}", style[1], style[2], size=10, anchor="ne",
+                                  padx=10, pady=3, tags=(tag,))
+                bc.tag_click(tag, lambda t=team, lv=level: self.after_idle(self._open_team, t, lv))   # หลังจบ event: หน้าจอวาดใหม่
+                right -= wd + S(8)
+        cy += S(62)
+        _, bb = bc.text(x + S(16), cy, f"ถูกยกระดับ {len(self.esc)} ใบ", size=11, bold=True)
+        bc.text(x + w - S(16), cy + S(2),
+                f"ด่วนติดต่อกันเกิน 1 วัน · ดีล ≥ {ESC_DEAL_MIN:,.0f} ที่มีความเสี่ยง · รอผู้บริหารอนุมัติ",
+                size=9, fill="#6B7280", anchor="ne")
+        cy = bb[3] + S(8)
+        bc.line(x + S(16), cy - S(4), x + w - S(16), cy - S(4))
+        if not self.esc:
+            bc.text(x + w / 2, cy + S(8), "ไม่มีรายการที่ถูกยกระดับ", size=10, fill="#9CA3AF", anchor="n")
+            cy += S(40)
+        lookup = self.df.set_index("so_number") if len(self.df) else self.df
+        for i, (so, why) in enumerate(self.esc[:TODO_ROWS]):
             top = cy
-            bc.badge(x + S(16), top + S(8), lv[0], lv[1], lv[2], size=9, padx=12, pady=3)
-            ox = x + S(104)
-            _, bb = bc.text(ox, top + S(6), r.so_number, size=10, bold=True)
-            _, bb2 = bc.text(ox, bb[3], clean_text(r.customer_name) or "-", size=8, fill="#6B7280", width=w * 0.22)
-            reason = (f"{r.reasons[0][1]}" + (f" · {len(r.reasons)} เหตุ" if len(r.reasons) > 1 else "")) if r.reasons else ""
-            _, bb3 = bc.text(x + w * 0.42, top + S(10), reason, size=9, width=w * 0.36)
-            pu = r.pu if r.pu else UNASSIGNED
-            bc.text(x + w - S(16), top + S(10), f"{pu} · {r.sale_key or '-'}", size=9,
-                    fill="#B91C1C" if not r.pu else "#6B7280", anchor="ne")
-            h = max(bb2[3], bb3[3], top + S(40)) - top + S(8)
-            cy = top + h
+            _, bb = bc.text(x + S(16), top + S(6), so, size=10, bold=True)
+            r = lookup.loc[so] if so in lookup.index else None
+            name = (clean_text(r["customer_name"]) or "-") if r is not None else "-"
+            _, bb2 = bc.text(x + S(16), bb[3], name, size=8, fill="#6B7280", width=w * 0.3)
+            _, bb3 = bc.text(x + w * 0.37, top + S(8), " · ".join(why), size=9, fill="#B91C1C", width=w * 0.34)
+            who = f"{r['pu'] or UNASSIGNED} · {r['sale_key'] or '-'}" if r is not None else ""
+            bc.text(x + w - S(86), top + S(10), who, size=9, fill="#6B7280", anchor="ne")
+            tag = f"esc_{i}"
+            bc.badge(x + w - S(16), top + S(8), "เปิดดู", "#EEF2FF", "#1E3A8A", size=9, anchor="ne", padx=10, pady=3, tags=(tag,))
+            bc.tag_click(tag, lambda s=so: self._open_detail(s))
+            cy = max(bb2[3], bb3[3], top + S(40)) + S(8)
             bc.line(x + S(16), cy - S(2), x + w - S(16), cy - S(2), fill="#F3F4F6")
-        if len(todo) > TODO_ROWS:
-            bc.text(x + S(16), cy + S(4), f"และอีก {len(todo) - TODO_ROWS} รายการ — ดูทั้งหมดที่แท็บ 'ภาพรวมฝ่ายขาย' / 'กระดานงานจัดซื้อ'",
-                    size=9, fill="#6B7280")
+        if len(self.esc) > TODO_ROWS:
+            tag = "esc_all"
+            bc.text(x + S(16), cy + S(4), f"และอีก {len(self.esc) - TODO_ROWS} รายการ — คลิกดูทั้งหมด", size=9,
+                    fill="#1D4ED8", tags=(tag,))
+            bc.tag_click(tag, lambda: self._open_list("รายการที่ถูกยกระดับ", [s for s, _ in self.esc]))
             cy += S(24)
         bottom = cy + S(10)
+        bc.set_rrect(bg, x, y, x + w, bottom, r=S(12))
+        return bottom
+
+    # ---- สัดส่วนประเภทงาน (Stock/Trade) ----
+    def _draw_types(self, x, y, w):
+        from so_overview import TYPE_STYLE
+        bc = self.board
+        S = bc.S
+        bg = self._card(x, y, w, 10)
+        bc.text(x + S(16), y + S(14), "สัดส่วน Stock / Trade (รอบคอมนี้)", size=13, bold=True)
+        cy = y + S(48)
+        total = sum(v for _, v in self.type_share)
+        if total <= 0:
+            bc.text(x + w / 2, cy, "ยังไม่มียอดขายในรอบนี้", size=10, fill="#9CA3AF", anchor="n")
+            bottom = cy + S(40)
+        else:
+            for name, value in self.type_share:
+                bc.text(x + S(16), cy, name, size=10, bold=True)
+                bc.text(x + w - S(16), cy, f"{value:,.0f} · {value / total * 100:.1f}%", size=10, anchor="ne")
+                cy += S(22)
+                bc.bar(x + S(16), cy, w - S(32), S(8), value / total, color=TYPE_STYLE[name][1])
+                cy += S(18)
+            _, bb = bc.text(x + S(16), cy + S(2), "แบ่งตามประเภทงานของ SO (ดูจากรหัสคลังใน PO) · ยอดค่าสินค้าก่อน VAT",
+                            size=8, fill="#6B7280", width=w - S(32))
+            bottom = bb[3] + S(10)
         bc.set_rrect(bg, x, y, x + w, bottom, r=S(12))
         return bottom
 
@@ -761,7 +873,11 @@ class ExecutiveDailyBoard(CTkFrame):
                     kpi.to_excel(xw, index=False, sheet_name="สรุป")
                     rf.summary_table(self.sold, self.today_df, "สะสมรอบคอม", self.period_text).to_excel(
                         xw, index=False, sheet_name="สรุปยอดแบบ Excel")
+                    pd.DataFrame([(so, " | ".join(why)) for so, why in self.esc], columns=["เลขที่ SO", "เหตุที่ยกระดับ"]
+                                 ).to_excel(xw, index=False, sheet_name="ยกระดับถึงผู้บริหาร")
                     todo_out.to_excel(xw, index=False, sheet_name="ต้องทำวันนี้")
+                    pd.DataFrame(self.type_share, columns=["ประเภทงาน", "ยอดค่าสินค้า (ก่อน VAT)"]).to_excel(
+                        xw, index=False, sheet_name="Stock-Trade")
                     daily.to_excel(xw, index=False, sheet_name="ยอดรายวัน")
                     by_sale.to_excel(xw, index=False, sheet_name="รายเซลส์")
                     sold_out.to_excel(xw, index=False, sheet_name="SO ในรอบ (MTD)")

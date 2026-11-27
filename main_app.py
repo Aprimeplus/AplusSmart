@@ -1,5 +1,6 @@
 import matplotlib
 import tkinter as tk
+import popup_placement
 from customtkinter import set_appearance_mode, CTk, CTkToplevel, CTkLabel, CTkFont, CTkFrame, CTkImage, CTkProgressBar
 import psycopg2
 from psycopg2.extras import DictCursor
@@ -290,6 +291,7 @@ class AppContainer(CTk):
             print("ไม่พบไฟล์ไอคอน app_icon.ico หรือไฟล์ไม่ใช่รูปแบบที่ถูกต้อง")
         self.geometry("1600x900")
         set_appearance_mode("Light")
+        popup_placement.install(self)          # popup เด้งจอเดียวกับหน้าต่างหลักเสมอ
         # ค้นหาบรรทัดนี้ใน __init__
         self.THEME = {
             "sale": {"primary": "#3B82F6", "header": "#1D4ED8", "bg": "#EFF6FF", "row": "#EFF6FF"}, 

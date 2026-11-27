@@ -11,18 +11,22 @@
 #   งานเปิด (รอรับ/ระหว่างจัดซื้อ) ที่เลยกำหนดเกิน STALE_DAYS วัน ไม่แสดงบนกระดาน (บอกจำนวนไว้ท้ายหน้า)
 import tkinter as tk
 from tkinter import messagebox, filedialog
-from datetime import date, datetime
+from datetime import date
 import traceback
 
 import pandas as pd
 from customtkinter import (CTkFrame, CTkLabel, CTkButton, CTkFont, CTkOptionMenu)
 
-from custom_widgets import DateSelector
+import report_filter as rf
 from canvas_board import BoardCanvas, clean_text
 
 STALE_DAYS = 14                       # งานเปิดที่เลยกำหนดเกินกี่วันถึงจะซ่อน
 AUTO_REFRESH_MS = 5 * 60 * 1000       # รีเฟรชอัตโนมัติทุก 5 นาที
 UNASSIGNED = "ยังไม่มีผู้รับ"
+ALL_OPEN = "ไม่กรองวันที่"                         # ค่าเริ่มต้น: เห็นทุกงานบนกระดาน
+BOARD_DATE_BASIS = {"วันเปิด SO": "bill_date", "วันส่ง": "delivery", "วันเปิด PO": "first_po"}
+# กลุ่มเรียงการ์ด: MTO/โครงการ → Trade/ผสม (รวมที่ยังไม่ทราบ กันงานด่วนจมล่าง) → Stock
+TYPE_SORT = {"MTO": 0, "โครงการ": 0, "Trade": 1, "ผสม": 1, "ไม่ทราบ": 1, "Stock": 2}
 
 COLS = [
     ("wait", "รอจัดซื้อรับงาน", "#B45309"),
@@ -104,10 +108,9 @@ class PurchasingDailyBoard(CTkFrame):
         self.df = pd.DataFrame()
         self._stale_hidden = 0
         self._pu_staff_total = 0
-        self._auto_date = date.today()          # วันที่ที่ตั้งให้อัตโนมัติ (เลื่อนเป็นวันนี้เองเมื่อเปิดค้างข้ามวัน)
 
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)
 
         # ---------- header ----------
         head = CTkFrame(self, fg_color="white", corner_radius=10)
@@ -125,28 +128,43 @@ class PurchasingDailyBoard(CTkFrame):
                                      command=lambda _v: self.render())
         self.pu_menu.pack(side="right", padx=6)
         CTkLabel(head, text="ผู้รับงาน:", text_color="#6B7280").pack(side="right")
-        self.date_sel = DateSelector(head)
-        self.date_sel.pack(side="right", padx=(0, 14))
-        self.date_sel.set_date(date.today())
-        CTkLabel(head, text="วันที่รายงาน:", text_color="#6B7280").pack(side="right")
+
+        # ---------- ตัวกรอง ----------
+        bar = CTkFrame(self, fg_color="white", corner_radius=10)
+        bar.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 6))
+        choices = CTkFrame(bar, fg_color="transparent")
+        choices.pack(side="top", fill="x", padx=12, pady=(8, 0))
+        CTkLabel(choices, text="ประเภทงาน:", text_color="#6B7280").pack(side="left", padx=(0, 6))
+        self.type_var = tk.StringVar(value="ทั้งหมด")
+        CTkOptionMenu(choices, variable=self.type_var, width=130,
+                      values=["ทั้งหมด", "MTO", "โครงการ", "Trade", "ผสม", "Stock", "ไม่ทราบ"],
+                      command=lambda _v: self.render()).pack(side="left")
+        CTkLabel(choices, text="กรองวันที่ตาม:", text_color="#6B7280").pack(side="left", padx=(18, 6))
+        self.basis_var = tk.StringVar(value=ALL_OPEN)
+        CTkOptionMenu(choices, variable=self.basis_var, width=140, values=[ALL_OPEN] + list(BOARD_DATE_BASIS),
+                      command=lambda _v: self.render()).pack(side="left")
+        CTkLabel(choices, text="คลิกการ์ดเพื่อดูรายละเอียด", text_color="#6B7280").pack(side="right")
+        self.filter = rf.FilterBar(bar, self.pg_engine, on_change=self._on_date_change)
+        self.filter.pack(side="top", fill="x", padx=12, pady=8)
 
         # ---------- canvas body ----------
         self.board = BoardCanvas(self, bg="#F3F4F6", on_resize=self.render)
-        self.board.grid(row=1, column=0, sticky="nsew", padx=6, pady=(0, 4))
+        self.board.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 4))
 
         self.note_lbl = CTkLabel(self, text="", font=CTkFont(size=11), text_color="#6B7280", anchor="w")
-        self.note_lbl.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 8))
+        self.note_lbl.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 8))
 
         self.after(150, self.load_data)
         self._schedule_refresh()
 
     # ------------------------------------------------------------------ data
     def _report_date(self):
-        s = self.date_sel.get_date()
-        try:
-            return datetime.strptime(s, "%Y-%m-%d").date() if s else date.today()
-        except Exception:
-            return date.today()
+        return date.today()                     # กระดานคือสถานะ "ณ ตอนนี้" ; ตัวกรองวันที่ใช้เลือกงาน ไม่เปลี่ยน D-x
+
+    def _on_date_change(self):
+        if self.basis_var.get() == ALL_OPEN:    # เลือกช่วงวันที่แล้วแต่ยังไม่บอกว่ากรองตามอะไร → ใช้วันส่ง
+            self.basis_var.set("วันส่ง")
+        self.render()
 
     def load_data(self, silent=False):
         try:
@@ -159,7 +177,12 @@ class PurchasingDailyBoard(CTkFrame):
                 self._pu_staff_total = 0
 
             self.df, self._stale_hidden = load_board(self.pg_engine, self._report_date())
-            self.df["hint"] = self.df.apply(self._hint, axis=1)
+            self.df["hint"] = self.df.apply(self._hint, axis=1) if len(self.df) else pd.Series(dtype=object)
+            import so_overview                  # import ตอนใช้ กันวนกับ so_overview ที่ import โมดูลนี้
+            info = so_overview.load_info(self.pg_engine, list(self.df["so_number"]))
+            self.df["ptype"] = self.df["so_number"].map(info["ptype"].to_dict()).fillna(so_overview.UNKNOWN)
+            for col in ("bill_date", "first_po"):
+                self.df[col] = self.df["so_number"].map(info[col].to_dict())
 
             pus = sorted({p for p in self.df["pu"].dropna()})
             cur = self.pu_var.get()
@@ -192,12 +215,24 @@ class PurchasingDailyBoard(CTkFrame):
 
     def _filtered(self):
         df = self.df
-        v = self.pu_var.get()
-        if v == "ทั้งหมด" or df.empty:
+        if df.empty:
             return df
+        v = self.pu_var.get()
         if v == UNASSIGNED:
-            return df[df["pu"].isna()]
-        return df[df["pu"] == v]
+            df = df[df["pu"].isna()]
+        elif v != "ทั้งหมด":
+            df = df[df["pu"] == v]
+        if self.type_var.get() != "ทั้งหมด":
+            df = df[df["ptype"] == self.type_var.get()]
+        col = BOARD_DATE_BASIS.get(self.basis_var.get())
+        if col:
+            d1, d2 = self.filter.get_range()
+            df = df[df[col].map(lambda d: d is not None and not pd.isna(d) and d1 <= d <= d2).astype(bool)]
+        return df
+
+    def _open_detail(self, so_number):
+        import so_overview
+        so_overview.SODetailWindow(self, self.app_container, so_number)
 
     # ---------------------------------------------------------------- render
     def render(self):
@@ -246,7 +281,7 @@ class PurchasingDailyBoard(CTkFrame):
 
         # ---- แถบภาระงานต่อผู้รับงาน (แนวนอน อยู่เหนือกระดาน) + กระดานเต็มความกว้าง ----
         total_w = W - 2 * M
-        y = self._draw_workload(M, y, total_w, self.df if self.pu_var.get() == "ทั้งหมด" else df) + G * 1.5
+        y = self._draw_workload(M, y, total_w, df) + G * 1.5
         cwid = (total_w - (len(COLS) - 1) * G) / len(COLS)
         bottoms = []
         for ci, (key, title, color) in enumerate(COLS):
@@ -260,6 +295,11 @@ class PurchasingDailyBoard(CTkFrame):
             txt += (f"  |  ไม่แสดงงานเปิดที่เลยกำหนดเกิน {STALE_DAYS} วัน {self._stale_hidden} รายการ "
                     f"(ดูได้ที่แท็บ 'รายงานเดิม')")
         self.note_lbl.configure(text=txt)
+        d1, d2 = self.filter.get_range()
+        span = rf.th_date(d1) if d1 == d2 else f"{rf.th_date(d1)} – {rf.th_date(d2)}"
+        basis = self.basis_var.get()
+        self.filter.info.configure(text=f"กรองตาม{basis} {span}" if basis in BOARD_DATE_BASIS
+                                   else "แสดงทุกงานบนกระดาน (ยังไม่กรองวันที่)")
 
     def _draw_column(self, x, y, w, key, title, color, rows):
         bc = self.board
@@ -271,11 +311,17 @@ class PurchasingDailyBoard(CTkFrame):
         total = rows["sales_service_amount"].sum() if len(rows) else 0
         bc.text(x + w - pad, y + S(10), f"{len(rows)} ใบ · {_fmt_money_short(total)}", size=9, bold=True, fill="#4B5563", anchor="ne")
         cy = y + S(40)
+        if rows is not None and len(rows):
+            counts = rows["ptype"].value_counts()
+            text = " · ".join(f"{t} {int(counts[t])}" for t in TYPE_SORT if t in counts.index)
+            _, bb = bc.text(x + pad, y + S(32), text, size=9, fill="#6B7280", width=w - 2 * pad)
+            cy = bb[3] + S(6)
         if rows is None or len(rows) == 0:
             bc.text(x + w / 2, cy + S(14), "— ไม่มีงาน —", size=10, fill="#9CA3AF", anchor="n")
             cy += S(50)
         else:
-            for r in rows.sort_values(["n", "so_number"]).itertuples():
+            ordered = rows.assign(_t=rows["ptype"].map(TYPE_SORT)).sort_values(["_t", "n", "so_number"])
+            for r in ordered.itertuples():
                 cy += self._draw_job_card(x + S(8), cy, w - S(16), r) + S(8)
         bc.set_rrect(bg, x, y, x + w, cy + S(4), r=S(10))
         return cy + S(4)
@@ -284,13 +330,17 @@ class PurchasingDailyBoard(CTkFrame):
         bc = self.board
         S = bc.S
         sev = SEV[_severity(int(r.n))]
-        card = bc.rrect(x, y, x + w, y + 10, r=S(8), fill="white", outline="#E5E7EB")
+        tag = f"job_{r.so_number}"
+        card = bc.rrect(x, y, x + w, y + 10, r=S(8), fill="white", outline="#E5E7EB", tags=(tag,))
         bar_w = S(5)
         pad = S(10)
         tx = x + bar_w + pad
         right = x + w - pad
         cy = y + S(8)
         _, bb = bc.text(tx, cy, r.so_number, size=11, bold=True)
+        from so_overview import TYPE_STYLE
+        style = TYPE_STYLE.get(r.ptype, TYPE_STYLE["ไม่ทราบ"])
+        bc.badge(bb[2] + S(6), cy - S(1), r.ptype, style[0], style[1], size=8, padx=6, pady=1)
         bc.badge(right, cy - S(2), _d_label(int(r.n)), sev[1], sev[2], size=9, anchor="ne", padx=7, pady=2)
         cy = bb[3] + S(2)
         _, bb = bc.text(tx, cy, clean_text(r.customer_name) or "-", size=9, fill="#6B7280", width=right - tx)
@@ -306,6 +356,10 @@ class PurchasingDailyBoard(CTkFrame):
         h = cy + bc.font(9).metrics("linespace") + S(8) - y
         bc.set_rrect(card, x, y, x + w, y + h, r=S(8))
         bc.rect(x + 1, y + S(6), x + bar_w, y + h - S(6), fill=sev[0])
+        for item in bc.canvas.find_all():                 # ทุกชิ้นที่วาดหลังพื้นการ์ด = คลิกได้ทั้งการ์ด
+            if item > card:
+                bc.canvas.addtag_withtag(tag, item)
+        bc.tag_click(tag, lambda so=r.so_number: self._open_detail(so))
         return h
 
     def _draw_workload(self, x, y, w, df):
@@ -348,7 +402,8 @@ class PurchasingDailyBoard(CTkFrame):
             return
         names = {k: t for k, t, _c in COLS}
         out = pd.DataFrame({
-            "เลขที่ SO": df["so_number"], "สถานะงาน": df["col"].map(names), "ลูกค้า": df["customer_name"],
+            "เลขที่ SO": df["so_number"], "สถานะงาน": df["col"].map(names), "ประเภทงาน": df["ptype"],
+            "ลูกค้า": df["customer_name"],
             "เซลส์": df["sale_key"], "ผู้รับงาน (PU)": df["pu"].fillna(UNASSIGNED),
             "วันส่ง": df["delivery"].apply(lambda d: f"{d.day:02d}/{d.month:02d}/{d.year + 543}"),
             "D-x": df["n"].apply(lambda n: _d_label(int(n))), "ยอดขาย (ก่อน VAT)": df["sales_service_amount"],
@@ -377,9 +432,7 @@ class PurchasingDailyBoard(CTkFrame):
             if not self.winfo_exists():
                 return
             if self.winfo_ismapped():          # รีเฟรชเฉพาะตอนผู้ใช้กำลังเปิดดูหน้านี้
-                if self._report_date() == self._auto_date and date.today() != self._auto_date:
-                    self.date_sel.set_date(date.today())      # เปิดค้างข้ามวัน → เลื่อนเป็นวันนี้เอง (ถ้าผู้ใช้ไม่ได้เลือกวันอื่นไว้)
-                    self._auto_date = date.today()
+                self.filter.roll_over()                    # เปิดค้างข้ามวัน → เลื่อนช่วงของปุ่มด่วนเอง
                 self.load_data(silent=True)
             self._schedule_refresh()
         except Exception:

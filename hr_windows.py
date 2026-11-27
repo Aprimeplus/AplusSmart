@@ -1,5 +1,6 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, TclError 
+from post_verify_alerts import sync_lots_after_hr_verify, lot_warning_text
 from customtkinter import (CTkToplevel, CTkTextbox, CTkScrollableFrame, CTkLabel, CTkFont, CTkFrame, CTkButton, CTkEntry, CTkRadioButton, CTkOptionMenu, CTkInputDialog)
 from tkinter import messagebox
 import json
@@ -1496,8 +1497,10 @@ class HRVerificationWindow(CTkToplevel):
                     float(self.cost_multiplier_var.get()), so_id
                 )
                 cursor.execute(update_query, params)
+                lot_warnings = sync_lots_after_hr_verify(cursor, [so_id])
             conn.commit()
-            messagebox.showinfo("สำเร็จ", "ยืนยันและบันทึกข้อมูลเรียบร้อยแล้ว", parent=self.master)
+            messagebox.showinfo("สำเร็จ", "ยืนยันและบันทึกข้อมูลเรียบร้อยแล้ว" + lot_warning_text(lot_warnings),
+                                parent=self.master)
             self._on_close()
 
         except Exception as e:

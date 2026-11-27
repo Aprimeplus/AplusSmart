@@ -142,3 +142,51 @@ def record_po_edit_by_id(cursor, po_id, by_user, detail=''):
     if not row:
         return None
     return record_po_edit_if_post_verify(cursor, row[0], row[1], by_user, detail)
+
+
+def sync_lots_after_hr_verify(cursor, commission_ids):
+    """SO ที่เป็น Lot โครงการ: HR ตรวจผ่าน = ถือว่า "วางบิลแล้ว" และคิดธงเก็บเงินครบ/ครบเงื่อนไขใหม่
+    ต้องเรียกจาก **ทุกทาง** ที่เปลี่ยน SO เป็น HR Verified ไม่งั้น Lot จะถูกตัดออกจากการคิดค่าคอมเงียบๆ
+    (เคส SO6909ID014-L4) · กติกาเก็บเงินครบตรงกับ project_screen._sync_payment_collected (ส่วนต่าง >= 0)
+    ครอบด้วย savepoint: ถ้าพัง การตรวจอนุมัติของ HR ยังสำเร็จ
+    คืนข้อความเตือนของ Lot ที่ยังไม่ครบเงื่อนไข (list) ; อัปเดตไม่สำเร็จก็เตือน"""
+    ids = [int(i) for i in commission_ids]
+    if not ids:
+        return []
+    cursor.execute("SAVEPOINT lot_sync")
+    try:
+        cursor.execute("""
+            UPDATE project_lots l
+            SET invoice_recorded_flag = TRUE,
+                payment_collected_flag = (COALESCE(c.difference_amount, -1) >= 0),
+                payment_collected_date = CASE WHEN COALESCE(c.difference_amount, -1) >= 0
+                                              THEN COALESCE(l.payment_collected_date, CURRENT_DATE) END,
+                kpi_qualified_flag = (COALESCE(l.delivered_flag, FALSE) AND COALESCE(c.difference_amount, -1) >= 0),
+                status = CASE WHEN l.delivered_flag AND COALESCE(c.difference_amount, -1) >= 0 THEN 'Collected'
+                              ELSE 'Invoiced' END
+            FROM commissions c
+            WHERE c.so_number = l.so_number AND c.is_active = 1 AND c.id = ANY(%s)
+              AND l.status IS DISTINCT FROM 'Cancelled'
+            RETURNING l.so_number, COALESCE(l.delivered_flag, FALSE), l.payment_collected_flag
+        """, (ids,))
+        rows = cursor.fetchall()
+        cursor.execute("RELEASE SAVEPOINT lot_sync")
+    except Exception as e:
+        cursor.execute("ROLLBACK TO SAVEPOINT lot_sync")
+        print(f"[post_verify_alerts] sync_lots_after_hr_verify error: {e}")
+        return ["อัปเดตข้อมูล Lot โครงการไม่สำเร็จ — ตรวจธง Lot ที่หน้าจัดการโครงการก่อนคิดค่าคอม"]
+    warnings = []
+    for so_number, delivered, paid in rows:
+        missing = [text for ok, text in ((delivered, "ยังไม่บันทึกว่าส่งของแล้ว"), (paid, "ยังเก็บเงินไม่ครบ")) if not ok]
+        if missing:
+            warnings.append(f"{so_number}: {' และ '.join(missing)}")
+    return warnings
+
+
+def lot_warning_text(warnings):
+    """ข้อความต่อท้ายกล่องแจ้งผลการตรวจ ; ไม่มี Lot ติดเงื่อนไข = ว่าง"""
+    if not warnings:
+        return ""
+    shown = "\n".join(warnings[:10]) + (f"\n... และอีก {len(warnings) - 10} รายการ" if len(warnings) > 10 else "")
+    return f"\n\n⚠ Lot โครงการต่อไปนี้จะยังไม่ถูกคิดค่าคอม:\n{shown}"
+

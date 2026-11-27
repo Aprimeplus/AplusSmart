@@ -131,12 +131,13 @@ def risk_reasons(r):
     return [(c, out[c]) for c in RISK_ORDER if c in out]
 
 
-def load_scope(engine, rep):
-    """โหลดขอบเขต SO ของรายงาน (งานเปิด + PO Sent ที่ยังไม่ผ่านวันส่ง) พร้อมคำนวณ D-x, ยอดต่าง, เหตุความเสี่ยง, ระดับ
-    ใช้ร่วมกันทั้งกระดานฝ่ายขายและภาพรวมผู้บริหาร เพื่อให้ตัวเลขตรงกันทุกหน้า — คืน (DataFrame, จำนวนงานเปิดค้างเก่าที่ซ่อน)"""
-    raw = pd.read_sql_query(_SQL_SCOPE, engine)
+NO_DELIVERY = 9999            # D-x ของ SO ที่ไม่มีวันส่ง (ไม่เข้าเงื่อนไขเสี่ยงส่งไม่ทัน)
+
+
+def enrich(raw, rep):
+    """เติมคอลัมน์คำนวณ (D-x, ยอดที่ต้องชำระ, ค้างชำระ, ยอดต่างจากสูตร) ให้ผลจาก SQL รูปแบบ _SQL_SCOPE"""
     raw["delivery"] = pd.to_datetime(raw["delivery"]).dt.date
-    raw["n"] = raw["delivery"].apply(lambda d: (d - rep).days)
+    raw["n"] = raw["delivery"].apply(lambda d: NO_DELIVERY if pd.isna(d) else (d - rep).days)
     raw["pu"] = raw["pu"].apply(lambda v: v if isinstance(v, str) and v.strip() else None)
     for c in ("goods", "service", "ship", "paid", "diff"):
         raw[c] = pd.to_numeric(raw[c], errors="coerce").fillna(0.0)
@@ -148,15 +149,27 @@ def load_scope(engine, rep):
     ok = ((raw["required"] - exp_vat).abs() <= TOL) | ((raw["required"] - exp_cash).abs() <= TOL) | (raw["required"] <= TOL)
     raw["dq_diff"] = (raw["required"] - exp_vat).where(~ok, None)           # เก็บส่วนต่างเฉพาะแถวที่ไม่ตรงสูตร
     raw["dq_diff"] = raw["dq_diff"].apply(lambda v: None if pd.isna(v) else float(v))
+    return raw
+
+
+def add_risk(df):
+    """เติมเหตุความเสี่ยงและระดับ"""
+    # ตารางว่าง (เช่น เลือกวันที่ล่วงหน้า) → apply จะคืน DataFrame แล้ว error
+    df["reasons"] = df.apply(risk_reasons, axis=1) if not df.empty else pd.Series(dtype=object)
+    df["level"] = df["reasons"].apply(
+        lambda rs: "urgent" if any(RISK_LEVEL[c] == "urgent" for c, _ in rs) else ("watch" if rs else "normal"))
+    return df
+
+
+def load_scope(engine, rep):
+    """โหลดขอบเขต SO ของรายงาน (งานเปิด + PO Sent ที่ยังไม่ผ่านวันส่ง) พร้อมคำนวณ D-x, ยอดต่าง, เหตุความเสี่ยง, ระดับ
+    ใช้ร่วมกันทั้งกระดานฝ่ายขายและภาพรวมผู้บริหาร เพื่อให้ตัวเลขตรงกันทุกหน้า — คืน (DataFrame, จำนวนงานเปิดค้างเก่าที่ซ่อน)"""
+    raw = enrich(pd.read_sql_query(_SQL_SCOPE, engine), rep)
 
     is_open = raw["status"].isin(["Pending PU", "PO In Progress"])
     stale = is_open & (raw["n"] < -STALE_DAYS)
     keep = (~stale) & (is_open | (raw["n"] >= 0))
-    df = raw[keep].reset_index(drop=True)
-    # ไม่มี SO ในขอบเขต (เช่น เลือกวันที่ล่วงหน้า) → apply บนตารางว่างจะคืน DataFrame แล้ว error
-    df["reasons"] = df.apply(risk_reasons, axis=1) if not df.empty else pd.Series(dtype=object)
-    df["level"] = df["reasons"].apply(
-        lambda rs: "urgent" if any(RISK_LEVEL[c] == "urgent" for c, _ in rs) else ("watch" if rs else "normal"))
+    df = add_risk(raw[keep].reset_index(drop=True))
     return df, int(stale.sum())
 
 
@@ -191,6 +204,8 @@ class SalesDailyBoard(CTkFrame):
                   border_color="#D1D5DB", hover_color="#F3F4F6", command=self.export_excel).pack(side="right", padx=(6, 14))
         CTkButton(head, text="🔄 ดึงข้อมูล", width=110, fg_color="#1D4ED8", hover_color="#1E40AF",
                   command=self.load_data).pack(side="right", padx=6)
+        CTkButton(head, text="ตาราง SO แบบเต็ม", width=130, fg_color="white", text_color="#111827", border_width=1,
+                  border_color="#D1D5DB", hover_color="#F3F4F6", command=self.open_table).pack(side="right", padx=6)
         self.sale_var = tk.StringVar(value=self.locked_sale or "ทั้งหมด")
         self.sale_menu = CTkOptionMenu(head, variable=self.sale_var, values=[self.locked_sale or "ทั้งหมด"], width=150,
                                        command=self._on_sale_menu)
@@ -250,6 +265,18 @@ class SalesDailyBoard(CTkFrame):
             traceback.print_exc()
             if not silent:            # รีเฟรชอัตโนมัติไม่เด้งหน้าต่างซ้ำๆ ถ้าฐานข้อมูลสะดุด (คงข้อมูลเดิมไว้)
                 messagebox.showerror("Error", f"ดึงข้อมูลรายงานฝ่ายขายไม่สำเร็จ: {e}", parent=self)
+
+    def open_table(self):
+        import so_overview
+        s = self._active_sale()
+        period = self.today_df if s is None else self.today_df[self.today_df["sale_key"] == s]
+        so_overview.SOTableWindow(self, self.app_container, open_df=self._scope_df(),
+                                  period_sos=list(period["so_number"]) if len(period) else [],
+                                  period_text=f"{self.period_text} (กรองตาม{self.basis_var.get()})")
+
+    def _open_detail(self, so_number):
+        import so_overview
+        so_overview.SODetailWindow(self, self.app_container, so_number)
 
     def _on_sale_menu(self, _v):
         self.sale_pick = None
@@ -518,7 +545,7 @@ class SalesDailyBoard(CTkFrame):
             bc.tag_click(tag, lambda k=key: self._set_chip(k))
             cx -= cwid + S(6)
         _, bb = bc.text(x + S(16), y + S(44),
-                        "เรียงตามความเสี่ยง → วันส่ง → มูลค่า · สีแถบซ้าย = ระดับความเสี่ยง · ใต้ badge คือเหตุหลัก",
+                        "เรียงตามความเสี่ยง → วันส่ง → มูลค่า · สีแถบซ้าย = ระดับความเสี่ยง · ใต้ badge คือเหตุหลัก · คลิกเลข SO เพื่อดูรายละเอียด",
                         size=9, fill="#6B7280", width=w - S(32))
         cy = bb[3] + S(10)
 
@@ -552,7 +579,9 @@ class SalesDailyBoard(CTkFrame):
             so_size = 11
             while so_size > 8 and bc.font(so_size, True).measure(str(r.so_number)) > (xs[0][1] - xs[0][0]) - S(10):
                 so_size -= 1                      # เลข SO ยาวผิดปกติ ย่อให้พอดีคอลัมน์ ไม่ล้นไปทับป้ายความเสี่ยง
-            bc.text(xs[0][0] + S(6), ty, r.so_number, size=so_size, bold=True)
+            tag = f"so_{r.Index}"
+            bc.text(xs[0][0] + S(6), ty, r.so_number, size=so_size, bold=True, fill="#1D4ED8", tags=(tag,))
+            bc.tag_click(tag, lambda so=r.so_number: self._open_detail(so))
             # ความเสี่ยง: ป้าย + เหตุหลัก
             label = lv[0] + (f" · {len(r.reasons)} เหตุ" if len(r.reasons) > 1 else "")
             bw, bh = bc.badge(xs[1][0] + S(6), ty - S(2), label, lv[1], lv[2], size=9, padx=8, pady=2)

@@ -2,6 +2,7 @@
 
 import tkinter as tk
 from tkinter import ttk
+from post_verify_alerts import sync_lots_after_hr_verify, lot_warning_text
 from customtkinter import (CTkFrame, CTkLabel, CTkEntry, CTkFont, CTkButton,
                            CTkScrollableFrame, CTkTabview, filedialog,
                            CTkInputDialog, CTkOptionMenu, CTkCheckBox, CTkTextbox, CTkComboBox, CTkRadioButton, CTkToplevel)
@@ -4738,13 +4739,14 @@ class HRScreen(CTkFrame):
                 psycopg2.extras.execute_values(cursor, update_query, records_to_update,
                     template="(%s::int, %s::float, %s::float, %s::float, %s::float)", page_size=100)
                 updated_rows = cursor.rowcount
+                lot_warnings = sync_lots_after_hr_verify(cursor, [r[0] for r in records_to_update])
             conn.commit()
             
             # 🔥 [จุดแก้ที่ 4] จำชื่อเซลส์และเดือนที่ทำเสร็จ
             self.last_verified_period = f"{self.thai_months[int(selected_month)-1]} {int(selected_year)+543}"
             self.last_verified_sale = self.current_comparison_salesperson
 
-            messagebox.showinfo("สำเร็จ", f"ยืนยันข้อมูล {updated_rows} รายการเรียบร้อยแล้ว\n(อัปเดตรอบค่าคอมเป็นเดือน {selected_month}/{selected_year})", parent=self)
+            messagebox.showinfo("สำเร็จ", f"ยืนยันข้อมูล {updated_rows} รายการเรียบร้อยแล้ว\n(อัปเดตรอบค่าคอมเป็นเดือน {selected_month}/{selected_year})" + lot_warning_text(lot_warnings), parent=self)
             self._refresh_comparison_view()
 
         except Exception as e:
@@ -4838,31 +4840,8 @@ class HRScreen(CTkFrame):
                 psycopg2.extras.execute_values(cursor, update_query, records_to_update,
                     template="(%s::int, %s::float, %s::float, %s::float, %s::float)", page_size=100)
                 updated_rows = cursor.rowcount
+                lot_warnings = sync_lots_after_hr_verify(cursor, [r[0] for r in records_to_update])
             conn.commit()
-
-            # 🔥 [ป้องกันปัญหาที่เจอซ้ำ] SO งานโครงการ (Multi-Lot) ที่เพิ่งผ่าน HR Verified
-            # ยังต้องติ๊ก "วางบิลแล้ว" (invoice_recorded_flag) เองที่หน้าจัดการโครงการ ไม่งั้นจะถูกตัด
-            # ออกจากการคำนวณคอมฯ เงียบๆ (ดู POL-KPI-PROJECT-001) — เจอมาแล้ว 3 ครั้งที่ลืมติ๊ก
-            # กว่าจะรู้ตัวก็ตอนคำนวณคอมฯ ไปแล้ว จึงให้ "HR Verified" (ซึ่งคือคนยืนยันข้อมูลแล้วจริงๆ)
-            # เป็นสัญญาณเพียงพอที่จะถือว่า "วางบิลแล้ว" ไปเลยในตัว ไม่ต้องให้ติ๊กซ้ำอีกรอบ
-            try:
-                with conn.cursor() as cur_lot:
-                    cur_lot.execute("""
-                        UPDATE project_lots l
-                        SET invoice_recorded_flag = TRUE,
-                            kpi_qualified_flag = (l.delivered_flag AND COALESCE(c.difference_amount, 1) = 0),
-                            status = CASE
-                                WHEN l.delivered_flag AND COALESCE(c.difference_amount, 1) = 0 THEN 'Collected'
-                                WHEN l.delivered_flag THEN 'Delivered'
-                                ELSE l.status
-                            END
-                        FROM commissions c
-                        WHERE c.so_number = l.so_number AND c.is_active = 1
-                          AND l.so_number IN %s
-                    """, (tuple(so_numbers_to_verify),))
-                conn.commit()
-            except Exception as _e:
-                print(f"Error auto-updating project_lots invoice flag after HR Verified: {_e}")
 
             # 🔥 [เพิ่มตรงนี้] สร้างตัวแปรเก็บรอบที่เพิ่งตรวจสอบเสร็จ
             month_name = self.thai_months[int(selected_month) - 1]
@@ -4870,7 +4849,7 @@ class HRScreen(CTkFrame):
             self.app_container.last_verified_period = f"{month_name} {year_buddhist}"
             self.app_container.last_verified_sale = so_numbers_to_verify[0] # เก็บเป็นเบาะแสไว้ (ไม่ใช้ก็ไม่เป็นไร)
 
-            messagebox.showinfo("สำเร็จ", f"ยืนยันข้อมูล {updated_rows} รายการเรียบร้อยแล้ว\n(อัปเดตรอบค่าคอมเป็นเดือน {selected_month}/{selected_year})", parent=self)
+            messagebox.showinfo("สำเร็จ", f"ยืนยันข้อมูล {updated_rows} รายการเรียบร้อยแล้ว\n(อัปเดตรอบค่าคอมเป็นเดือน {selected_month}/{selected_year})" + lot_warning_text(lot_warnings), parent=self)
             self._refresh_comparison_view()
 
         except Exception as e:
