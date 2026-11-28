@@ -211,6 +211,8 @@ def calculate_monthly_commission(plan_name, comm_df, sales_target=0, operating_f
             # ค่าตัด/เจาะ reconciliation columns
             'cutting_drilling_fee',
             'po_cutting_vat_cost', 'po_cutting_cash_cost', 'po_cutting_item_cost',
+            # ค่าขนส่งที่จัดซื้อลงเป็นรายการสินค้า (รหัส EXP-0006, EXP-0174)
+            'po_transport_item_cost',
         ]
         
         for col in cols_to_fix:
@@ -255,6 +257,14 @@ def calculate_monthly_commission(plan_name, comm_df, sales_target=0, operating_f
         # (PO cutting เป็น pass-through — ถูก match กับ SO cutting แล้ว ไม่ควร × multiplier)
         po_cutting_to_remove = po_cutting_total.clip(upper=df['final_cost_amount'])
         product_cost_base = (df['final_cost_amount'] - po_cutting_to_remove).clip(lower=0)
+
+        # ค่าขนส่งที่ลงเป็นรายการใน PO (EXP-0006 ค่าขนส่ง, EXP-0174 ขนส่งย้ายเข้าคลัง) = ค่ารถ ไม่ใช่สินค้า (ตั้งแต่รอบ พ.ย. 2569 พร้อมกฎหักส่วนเกินจากยอดขาย):
+        # ออกจากต้นทุนสินค้า (ไม่ × ตัวคูณ) แล้วรวมกับค่ารถไปเทียบกับค่าส่ง/ค่าย้ายที่เก็บลูกค้า ; รอบเก่าคิดแบบเดิม
+        if excess_from_sales:
+            transport_item = df['po_transport_item_cost'].clip(lower=0, upper=product_cost_base)
+            product_cost_base = product_cost_base - transport_item
+            deduct_shipping_total = (total_shipping_cost + transport_item - total_shipping_revenue).clip(lower=0)
+            df['excess_stock_shipping'] = deduct_shipping_total
         total_cost_calculated = product_cost_base * df['cost_multiplier']
 
         # --- C. คำนวณกำไรสุทธิ (Final Profit) ---

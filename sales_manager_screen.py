@@ -1,4 +1,5 @@
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk, filedialog
 from customtkinter import (CTkFrame, CTkLabel, CTkFont, CTkButton,
                                CTkScrollableFrame, CTkInputDialog, CTkToplevel, CTkEntry,
@@ -513,12 +514,13 @@ class SalesManagerScreen(CTkFrame):
     # ✅ NEW TAB: SM APPROVAL พร้อม Dashboard กราฟ
     # =========================================================================
     def _create_approval_tab(self, parent):
-        """สร้างแท็บรออนุมัติ แบ่งเป็น Dashboard 40% + List 60%"""
+        """สร้างแท็บรออนุมัติ แบ่งเป็นสถิติตีกลับ 30% + รายการรออนุมัติ 70%"""
         parent.grid_columnconfigure(0, weight=1)
-        parent.grid_rowconfigure(0, weight=3)  # Dashboard ~30%
-        parent.grid_rowconfigure(1, weight=7)  # List ~70%
+        # uniform = ล็อกสัดส่วนความสูงจริง (ไม่ใส่ กราฟจะดันพื้นที่ตัวเองให้ใหญ่กว่า 30%)
+        parent.grid_rowconfigure(0, weight=3, uniform="sm_approval")
+        parent.grid_rowconfigure(1, weight=7, uniform="sm_approval")
 
-        # ========== ส่วนบน 40%: Dashboard กราฟ ==========
+        # ========== ส่วนบน 30%: Dashboard กราฟ ==========
         dashboard_container = CTkFrame(parent, fg_color="#F3F4F6", corner_radius=10)
         dashboard_container.grid(row=0, column=0, padx=10, pady=(10, 5), sticky="nsew")
         dashboard_container.grid_columnconfigure(0, weight=1)
@@ -526,7 +528,7 @@ class SalesManagerScreen(CTkFrame):
 
         # Header + Filters
         chart_header = CTkFrame(dashboard_container, fg_color="transparent")
-        chart_header.grid(row=0, column=0, sticky="ew", padx=15, pady=10)
+        chart_header.grid(row=0, column=0, sticky="ew", padx=15, pady=(6, 4))
         
         CTkLabel(chart_header, text="📊 สถิติการตีกลับงานรายบุคคล", 
                 font=CTkFont(size=16, weight="bold")).pack(side="left")
@@ -556,9 +558,10 @@ class SalesManagerScreen(CTkFrame):
 
         # พื้นที่กราฟ
         self.chart_area = CTkFrame(dashboard_container, fg_color="white", corner_radius=8)
-        self.chart_area.grid(row=1, column=0, padx=15, pady=(5, 15), sticky="nsew")
+        self.chart_area.grid(row=1, column=0, padx=15, pady=(0, 8), sticky="nsew")
+        self.chart_area.pack_propagate(False)      # กราฟย่อ/ขยายตามพื้นที่ ไม่ดันความสูง
 
-        # ========== ส่วนล่าง 60%: รายการ SO ==========
+        # ========== ส่วนล่าง 70%: รายการ SO ==========
         list_container = CTkFrame(parent, fg_color="transparent")
         list_container.grid(row=1, column=0, padx=10, pady=(5, 10), sticky="nsew")
         list_container.grid_columnconfigure(0, weight=1)
@@ -601,6 +604,33 @@ class SalesManagerScreen(CTkFrame):
         # โหลดข้อมูลครั้งแรก
         self.after(200, lambda: [self._update_rejection_chart(), self._load_approval_data()])
 
+    def _draw_reject_bars(self, canvas, rows, max_rej, title):
+        """แท่งแนวนอน: ชื่อ | แท่ง | จำนวนครั้ง (จำนวน SO) — ความสูงแถวและตัวอักษรปรับตามพื้นที่"""
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width < 50 or height < 40 or not rows:
+            return
+        title_h = min(26, height // 5)
+        canvas.create_text(8, title_h / 2, text=title, anchor="w", fill="#111827",
+                           font=("Tahoma", -max(11, min(15, int(title_h * 0.6))), "bold"))
+        row_h = min(44.0, (height - title_h - 2) / len(rows))
+        size = max(9, min(15, int(row_h * 0.62)))
+        font = tkfont.Font(family="Tahoma", size=-size)
+        name_w = max(font.measure(name) for name, _, _ in rows) + 18
+        value_w = font.measure("000 ครั้ง  (000 SO)") + 16
+        x0 = name_w
+        full = max(width - name_w - value_w - 8, 40)
+        for index, (name, count, so_count) in enumerate(rows):
+            middle = title_h + row_h * index + row_h / 2
+            half = row_h * 0.34
+            color = "#DC2626" if count >= max_rej else ("#F97316" if count >= max_rej * 0.5 else "#FBBF24")
+            length = full * count / max_rej
+            canvas.create_rectangle(x0, middle - half, x0 + full, middle + half, fill="#F3F4F6", outline="")
+            canvas.create_rectangle(x0, middle - half, x0 + length, middle + half, fill=color, outline="")
+            canvas.create_text(x0 - 10, middle, text=name, anchor="e", font=font, fill="#111827", tags=("name",))
+            canvas.create_text(x0 + length + 8, middle, text=f"{count} ครั้ง  ({so_count} SO)", anchor="w",
+                               font=font, fill="#374151")
+
     def _update_rejection_chart(self):
         """วาดกราฟแท่งแนวนอนแสดงจำนวนการตีกลับของแต่ละ Sale (KPI)"""
         for widget in self.chart_area.winfo_children():
@@ -639,8 +669,8 @@ class SalesManagerScreen(CTkFrame):
             
             if df.empty:
                 empty_frame = CTkFrame(self.chart_area, fg_color="transparent")
-                empty_frame.pack(expand=True, pady=30)
-                CTkLabel(empty_frame, text="✅", font=CTkFont(size=48)).pack()
+                empty_frame.pack(expand=True)
+                CTkLabel(empty_frame, text="✅", font=CTkFont(size=28)).pack()
                 CTkLabel(empty_frame, text="ไม่มีข้อมูลความผิดพลาดในรอบเดือนนี้ (KPI ดีเยี่ยม)",
                         font=CTkFont(size=15, weight="bold"), text_color="#16A34A").pack(pady=(5, 0))
                 return
@@ -652,54 +682,15 @@ class SalesManagerScreen(CTkFrame):
             total_so = int(df['so_count'].sum())
             max_rej = max(int(df['reject_count'].max()), 1)
 
-            fig_height = max(2.4, min(4.6, 1.3 + num_sales * 0.62))
-            fig, ax = plt.subplots(figsize=(9.5, fig_height), dpi=80)
-            fig.patch.set_facecolor('white')
+            # วาดเองบน Canvas ให้พอดีกับพื้นที่ทุกขนาด (กราฟรูปภาพเดิมไม่ย่อตามพื้นที่ แถวล่างและขอบขวาถูกตัด)
+            title = (f"KPI สถิติการถูกตีกลับ  •  รอบ {self.chart_month_var.get()} {self.chart_year_var.get()}"
+                     f"   —   รวม {total_rej} ครั้ง จาก {total_so} SO  (แดง = มากที่สุด)")
+            rows = [(str(r.sale_name), int(r.reject_count), int(r.so_count))
+                    for r in df.iloc[::-1].itertuples()]                  # มากสุดอยู่บนสุด
+            canvas = tk.Canvas(self.chart_area, bg="white", highlightthickness=0, width=1, height=1)
+            canvas.pack(fill="both", expand=True, padx=6, pady=4)
+            canvas.bind("<Configure>", lambda _e: self._draw_reject_bars(canvas, rows, max_rej, title))
 
-            # สีตามระดับ: มากสุด = แดงเข้ม, ครึ่งบน = ส้ม, น้อย = เหลืองอำพัน
-            def _bar_color(v):
-                ratio = v / max_rej
-                if ratio >= 0.999:
-                    return '#DC2626'
-                if ratio >= 0.5:
-                    return '#F97316'
-                return '#FBBF24'
-
-            colors = [_bar_color(v) for v in df['reject_count']]
-            ypos = range(num_sales)
-            # แท่งพื้นหลังสีจาง ให้เห็นสเกลเต็ม + ดูเป็นแท่งโปรเกรส
-            ax.barh(ypos, [max_rej * 1.25] * num_sales, color='#F3F4F6', height=0.62, zorder=1)
-            bars = ax.barh(ypos, df['reject_count'], color=colors, height=0.62, zorder=2)
-
-            ax.set_yticks(list(ypos))
-            ax.set_yticklabels(df['sale_name'], fontsize=14)
-            ax.set_xlim(0, max_rej * 1.25)
-            ax.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
-            ax.tick_params(axis='y', length=0, pad=8)
-            ax.tick_params(axis='x', labelsize=11, colors='#6B7280', length=0)
-            for side in ('top', 'right', 'left', 'bottom'):
-                ax.spines[side].set_visible(False)
-            ax.grid(axis='x', alpha=0.35, linestyle=':', linewidth=1, zorder=0)
-            ax.set_axisbelow(True)
-
-            for bar, rej, so_cnt in zip(bars, df['reject_count'], df['so_count']):
-                ax.text(bar.get_width() + max_rej * 0.02, bar.get_y() + bar.get_height() / 2,
-                        f"{int(rej)} ครั้ง  ({int(so_cnt)} SO)", va='center', ha='left',
-                        fontsize=13, fontweight='bold', color='#374151', zorder=3)
-
-            fig.suptitle(f"KPI สถิติการถูกตีกลับ  •  รอบ {self.chart_month_var.get()} {self.chart_year_var.get()}",
-                         x=0.02, ha='left', fontsize=16, fontweight='bold', color='#111827')
-            fig.text(0.02, 0.01 if num_sales > 3 else 0.02,
-                     f"รวม {total_rej} ครั้ง จาก {total_so} SO  |  แดง = ถูกตีกลับมากที่สุด",
-                     ha='left', va='bottom', fontsize=11, color='#6B7280')
-
-            fig.tight_layout(rect=(0, 0.06, 1, 0.92), pad=1.2)
-            canvas = FigureCanvasTkAgg(fig, master=self.chart_area)
-            canvas.draw()
-            canvas.get_tk_widget().pack(fill="x", expand=False, padx=10, pady=5)
-
-            plt.close(fig)
-            
         except Exception as e:
             print(f"Chart Error: {traceback.format_exc()}")
 

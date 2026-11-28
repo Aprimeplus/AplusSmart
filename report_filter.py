@@ -9,6 +9,7 @@ from customtkinter import CTkFrame, CTkLabel, CTkButton, CTkFont, CTkOptionMenu,
 
 import commission_cycle as cc
 from custom_widgets import DateSelector
+from post_verify_alerts import NON_COMMISSION_SALE_KEYS
 
 VAT = 1.07
 WORK_WEEKDAYS = (0, 1, 2, 3, 4, 5)                # จันทร์–เสาร์
@@ -89,6 +90,36 @@ def summary_table(acc, period, acc_label, period_label):
                         columns=["แถว"] + SUMMARY_COLUMNS)
 
 
+def cycle_choices(cycles):
+    """{ปี พ.ศ.: {ชื่อเดือน: รอบ}} สำหรับช่องเลือกแยกปี/เดือน (ชื่อรอบลงท้ายด้วยปี) เรียงตามวันที่"""
+    out = {}
+    for c in cycles:
+        month, year = c["name_th"].rsplit(" ", 1)
+        out.setdefault(year, {})[month] = c
+    return out
+
+
+def round_status(sold):
+    """สถานะยอดของรอบ: final = จ่ายค่าคอมครบทุกใบแล้ว ; checked = HR ตรวจแล้ว (รวมจ่ายแล้ว) ; pending = รอตรวจ
+    company = งานของบริษัท (Sale Center) ที่ไม่มีค่าคอม — อยู่ในยอดรวมแต่ไม่นับว่า "รอตรวจ" """
+    if sold is None or len(sold) == 0:
+        return dict(final=False, checked=0.0, pending=0.0, company=0.0)
+    goods = pd.to_numeric(sold["goods"], errors="coerce").fillna(0.0)
+    is_company = (sold["sale_key"].isin(NON_COMMISSION_SALE_KEYS) if "sale_key" in sold.columns
+                  else pd.Series(False, index=sold.index))
+    done = sold["status"].isin(["HR Verified", "Paid"])
+    paid = (sold["status"] == "Paid") | sold["payout_id"].notna()
+    return dict(final=bool((~is_company).any() and paid[~is_company].all()),
+                checked=float(goods[done & ~is_company].sum()), pending=float(goods[~done & ~is_company].sum()),
+                company=float(goods[is_company].sum()))
+
+
+def status_text(st):
+    head = "จ่ายค่าคอมครบแล้ว" if st["final"] else "ยังไม่สรุป"
+    text = f"{head} · HR ตรวจแล้ว {st['checked']:,.0f} · รอตรวจ {st['pending']:,.0f}"
+    return text + (f" · งานบริษัท (ไม่คิดคอม) {st['company']:,.0f}" if st.get("company") else "")
+
+
 def th_date(d):
     return f"{d.day:02d}/{d.month:02d}/{d.year + 543}"
 
@@ -132,13 +163,17 @@ class FilterBar(CTkFrame):
                       command=lambda k=key: self.set_quick(k)).pack(side="left", padx=2)
 
         self.cycle_box = CTkFrame(row, fg_color="transparent")
-        self._by_name = {c["name_th"]: c for c in self.cycles}
-        self.cycle_menu = CTkOptionMenu(self.cycle_box, values=list(self._by_name) or ["-"], width=220,
-                                        command=self._on_cycle)
+        self._choices = cycle_choices(self.cycles)
+        CTkLabel(self.cycle_box, text="เดือน", text_color="#6B7280").pack(side="left")
+        self.month_menu = CTkOptionMenu(self.cycle_box, values=["-"], width=190, command=lambda _v: self._on_cycle())
+        self.month_menu.pack(side="left", padx=(4, 10))
+        CTkLabel(self.cycle_box, text="ปี", text_color="#6B7280").pack(side="left")
+        self.year_menu = CTkOptionMenu(self.cycle_box, values=list(self._choices) or ["-"], width=90,
+                                       command=self._on_year)
+        self.year_menu.pack(side="left", padx=4)
         cur = cc.find_cycle(self.cycles, today)
         if cur:
-            self.cycle_menu.set(cur["name_th"])
-        self.cycle_menu.pack(side="left")
+            self.show_cycle(cur["name_th"])
 
         self.range_box.pack(side="left")
         self.info = CTkLabel(self, text="", font=CTkFont(size=12), text_color="#374151", anchor="w")
@@ -149,6 +184,27 @@ class FilterBar(CTkFrame):
     # ---- ค่าที่เลือก ----
     def get_range(self):
         return self.d1, self.d2
+
+    def selected_cycle(self):
+        """รอบที่เลือกในโหมด "รอบคอม" ; โหมดช่วงวันที่คืน None"""
+        return self._picked() if self.mode.get() == MODE_CYCLE else None
+
+    def _picked(self):
+        return self._choices.get(self.year_menu.get(), {}).get(self.month_menu.get())
+
+    def show_cycle(self, name):
+        """ตั้งช่องเดือน/ปีตามชื่อรอบ (เช่น "พ.ย. 2569") โดยยังไม่โหลดข้อมูล"""
+        month, year = name.rsplit(" ", 1)
+        self.year_menu.set(year)
+        self.month_menu.configure(values=list(self._choices.get(year, {})) or ["-"])
+        self.month_menu.set(month)
+
+    def _on_year(self, year):
+        months = list(self._choices.get(year, {}))
+        self.month_menu.configure(values=months or ["-"])
+        if self.month_menu.get() not in months:        # เช่น ช่วงพิเศษมีเฉพาะปี 2569
+            self.month_menu.set(months[0] if months else "-")
+        self._on_cycle()
 
     def set_range(self, d1, d2, notify=True):
         swapped = d1 > d2
@@ -200,14 +256,14 @@ class FilterBar(CTkFrame):
         if mode == MODE_CYCLE:
             self.range_box.pack_forget()
             self.cycle_box.pack(side="left")
-            self._on_cycle(self.cycle_menu.get())
+            self._on_cycle()
         else:
             self.cycle_box.pack_forget()
             self.range_box.pack(side="left")
             self.set_quick("today")
 
-    def _on_cycle(self, name):
-        cyc = self._by_name.get(name)
+    def _on_cycle(self):
+        cyc = self._picked()
         if cyc:
             self.quick = None
             self.d1, self.d2 = cyc["start_date"], cyc["end_date"]

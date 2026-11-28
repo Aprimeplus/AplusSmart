@@ -36,12 +36,33 @@ import qt_conversion as qcv
 
 
 
-def _payout_new_rule_sql():
-    """เงื่อนไข SQL (alias pl = commission_payout_logs): ใบจ่ายรอบ พ.ย. 2569 เป็นต้นไปใช้ยอดขายหลังหักส่วนเกินค่าส่ง/ค่าตัด
+def _payout_new_rule_sql(alias="pl"):
+    """เงื่อนไข SQL: ใบจ่ายรอบ พ.ย. 2569 เป็นต้นไปใช้ยอดขายหลังหักส่วนเกินค่าส่ง/ค่าตัด
     ให้ยอดขาย / GP% / สัดส่วน Normal-Below ในแดชบอร์ดอยู่บนฐานเดียวกัน (รอบเก่ายังใช้ยอดจากตาราง SO เหมือนเดิม)"""
     import business_logic
     y, m = business_logic.EXCESS_FROM_SALES_START
-    return f"(pl.commission_year * 12 + pl.commission_month) >= {int(y) * 12 + int(m)}"
+    return f"({alias}.commission_year * 12 + {alias}.commission_month) >= {int(y) * 12 + int(m)}"
+
+
+# ── ยอดขายเทียบเป้า = ค่าสินค้าอย่างเดียว (DEV-SPEC-RISK-6911-001: ไม่รวมค่าส่ง/ค่าตัด/ค่าเจาะ) ──
+# ยอดในใบจ่าย (total_sales) มาจาก final_sales_amount ซึ่งรวมค่าบริการ/ค่าส่งบางใบ จึงคิดใหม่จาก SO ที่ผูกกับใบจ่าย
+_PAYOUT_FEES = "(COALESCE(final_sales_amount, sales_service_amount) - COALESCE(sales_service_amount, 0))"
+_PAYOUT_GOODS_JOIN = f"""
+            LEFT JOIN (
+                SELECT payout_id,
+                       SUM(sales_service_amount) AS goods,
+                       SUM({_PAYOUT_FEES})       AS fees
+                FROM   commissions WHERE payout_id IS NOT NULL
+                GROUP  BY payout_id
+            ) gs ON gs.payout_id = c.id"""
+
+
+def _payout_goods_sql():
+    """ยอดค่าสินค้าของใบจ่าย (alias c = commission_payout_logs, gs = _PAYOUT_GOODS_JOIN)
+    รอบเก่า: ผลรวมค่าสินค้าของ SO ในใบจ่าย (ไม่มี SO ผูก เช่นข้อมูลเก่ามาก ใช้ยอดในใบจ่าย)
+    รอบใหม่: ยอดในใบจ่าย (หักส่วนเกินแล้ว) ลบค่าบริการ/ค่าส่งที่รวมอยู่"""
+    return (f"CASE WHEN {_payout_new_rule_sql('c')} THEN c.total_sales - COALESCE(gs.fees, 0) "
+            "ELSE COALESCE(gs.goods, c.total_sales) END")
 
 
 class SalesTargetWidget(CTkFrame):
@@ -476,7 +497,7 @@ class SalesTargetWidget(CTkFrame):
         query = f"""
             SELECT su.sale_name, su.sale_key, su.status,
                    COALESCE(su.sales_target, 0) * %s AS sales_target,
-                   COALESCE(SUM(c.total_sales), 0)   AS total_sales,
+                   COALESCE(SUM({_payout_goods_sql()}), 0)   AS total_sales,
                    0                                  AS total_outstanding,
                    COALESCE(SUM(cm_agg.total_gp), 0)       AS total_gp,
                    COALESCE(SUM(cm_agg.total_sales_amt), 0) AS total_sales_amt,
@@ -493,15 +514,17 @@ class SalesTargetWidget(CTkFrame):
                             THEN COALESCE(MAX(pl.total_sales), SUM(cm.final_sales_amount))
                             ELSE SUM(cm.final_sales_amount) END AS total_sales_amt,
                        CASE WHEN {_payout_new_rule_sql()}
-                            THEN COALESCE(MAX(pl.total_normal_sales), 0)
-                            ELSE SUM(CASE WHEN cm.final_margin >= 10 THEN cm.final_sales_amount ELSE 0 END) END AS sales_normal,
+                            THEN COALESCE(MAX(pl.total_normal_sales), 0) - COALESCE(SUM(CASE WHEN cm.final_margin >= 10
+                                 THEN cm.final_sales_amount - cm.sales_service_amount ELSE 0 END), 0)
+                            ELSE SUM(CASE WHEN cm.final_margin >= 10 THEN cm.sales_service_amount ELSE 0 END) END AS sales_normal,
                        CASE WHEN {_payout_new_rule_sql()}
-                            THEN COALESCE(MAX(pl.total_below_sales), 0)
-                            ELSE SUM(CASE WHEN cm.final_margin <  10 THEN cm.final_sales_amount ELSE 0 END) END AS sales_below
+                            THEN COALESCE(MAX(pl.total_below_sales), 0) - COALESCE(SUM(CASE WHEN cm.final_margin <  10
+                                 THEN cm.final_sales_amount - cm.sales_service_amount ELSE 0 END), 0)
+                            ELSE SUM(CASE WHEN cm.final_margin <  10 THEN cm.sales_service_amount ELSE 0 END) END AS sales_below
                 FROM   commissions cm
                 JOIN   commission_payout_logs pl ON pl.id = cm.payout_id
                 GROUP  BY cm.payout_id, pl.commission_year, pl.commission_month
-            ) cm_agg ON cm_agg.payout_id = c.id
+            ) cm_agg ON cm_agg.payout_id = c.id{_PAYOUT_GOODS_JOIN}
             WHERE  1=1
                    {sale_filter}
             GROUP  BY su.sale_name, su.sale_key, su.sales_target, su.role, su.status
@@ -897,7 +920,7 @@ class SalesTargetWidget(CTkFrame):
         n_miss = sum(1 for p in people_data if p['target'] > 0 and p['total_sales'] < p['target'])
         summary = (f"ทีมรวม  {team_sales:,.0f} / {team_target:,.0f} บาท  ({team_pct:.0f}%)     "
                    f"ถึงเป้า {n_hit} คน  ·  ยังไม่ถึง {n_miss} คน")
-        ax.set_title('ยอดขาย vs เป้าหมาย  (เฉพาะ SO ที่คิดค่าคอมแล้ว)',
+        ax.set_title('ยอดขาย vs เป้าหมาย  (SO ที่คิดค่าคอมแล้ว · ค่าสินค้าอย่างเดียว)',
                      fontsize=16, weight='semibold', color='#0F172A', loc='left', pad=36)
         ax.text(0, 1.015, summary, transform=ax.transAxes,
                 fontsize=10.5, color='#64748B', ha='left', va='bottom', weight='medium')
@@ -975,11 +998,11 @@ class SalesTargetWidget(CTkFrame):
             SELECT su.sale_name, su.sale_key,
                    c.commission_month AS month,
                    c.commission_year  AS year,
-                   COALESCE(SUM(c.total_sales), 0) AS total_sales
+                   COALESCE(SUM({_payout_goods_sql()}), 0) AS total_sales
             FROM   sales_users su
             JOIN   commission_payout_logs c
                    ON REPLACE(LOWER(su.sale_key), ' ', '') = REPLACE(LOWER(c.sale_key), ' ', '')
-                  AND {date_sql}
+                  AND {date_sql}{_PAYOUT_GOODS_JOIN}
             WHERE  su.status = 'Active'
                    AND su.role = 'Sale'
                    {sale_filter}
@@ -1243,7 +1266,7 @@ class SalesTargetWidget(CTkFrame):
         query = f"""
             SELECT su.sale_name, su.sale_key, su.status,
                    c.commission_month AS month,
-                   COALESCE(SUM(c.total_sales), 0)       AS sales,
+                   COALESCE(SUM({_payout_goods_sql()}), 0)       AS sales,
                    COALESCE(SUM(cm.total_gp), 0)         AS gp,
                    COALESCE(SUM(cm.total_sales_amt), 0)  AS gp_base
             FROM   sales_users su
@@ -1258,7 +1281,7 @@ class SalesTargetWidget(CTkFrame):
                 FROM   commissions cm2
                 JOIN   commission_payout_logs pl ON pl.id = cm2.payout_id
                 GROUP  BY cm2.payout_id, pl.commission_year, pl.commission_month
-            ) cm ON cm.payout_id = c.id
+            ) cm ON cm.payout_id = c.id{_PAYOUT_GOODS_JOIN}
             WHERE  1 = 1 {sale_filter}
             GROUP  BY su.sale_name, su.sale_key, su.status, c.commission_month
         """

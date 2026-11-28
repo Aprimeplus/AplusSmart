@@ -5404,6 +5404,8 @@ class HRScreen(CTkFrame):
                     COALESCE(po_costs.po_cutting_cash_cost, 0) as po_cutting_cash_cost,
                     -- ค่าตัด/เจาะ ที่เป็น EXP items ในรายการสินค้า (VAT case)
                     COALESCE(poi_cutting.po_cutting_item_cost, 0) as po_cutting_item_cost,
+                    -- ค่าขนส่งที่ลงเป็นรายการสินค้า (EXP-0006, EXP-0174) นับเป็นค่ารถ
+                    COALESCE(poi_transport.po_transport_item_cost, 0) as po_transport_item_cost,
                     -- live_cogs: ยอดรวม PO items ปัจจุบัน (ครบทุก item รวม EXP-0006)
                     COALESCE(live_cogs.total_item_cost, c.final_cost_amount) as live_cogs
                 FROM commissions c
@@ -5435,6 +5437,15 @@ class HRScreen(CTkFrame):
                       AND po.status NOT IN ('Cancelled', 'Cancelled by PU', 'Rejected', 'Rejected by SM')
                     GROUP BY po.so_number
                 ) poi_cutting ON poi_cutting.so_number = c.so_number
+                LEFT JOIN (
+                    SELECT po.so_number,
+                           SUM(COALESCE(poi.total_price, 0)) as po_transport_item_cost
+                    FROM purchase_order_items poi
+                    JOIN purchase_orders po ON po.id = poi.purchase_order_id
+                    WHERE (COALESCE(poi.product_code, '') LIKE 'EXP-0006%%' OR COALESCE(poi.product_code, '') LIKE 'EXP-0174%%')
+                      AND po.status NOT IN ('Cancelled', 'Cancelled by PU', 'Rejected', 'Rejected by SM')
+                    GROUP BY po.so_number
+                ) poi_transport ON poi_transport.so_number = c.so_number
                 LEFT JOIN (
                     -- ใช้ total_cost จาก purchase_orders (หักส่วนลดท้ายบิลแล้ว) แทน SUM items
                     SELECT so_number, COALESCE(SUM(total_cost), 0) as total_item_cost
@@ -5579,6 +5590,8 @@ class HRScreen(CTkFrame):
                         + pd.to_numeric(self.current_comm_df['relocation_cost'], errors='coerce').fillna(0))
             _po_ship = (pd.to_numeric(self.current_comm_df['shipping_to_stock_cost'], errors='coerce').fillna(0)
                         + pd.to_numeric(self.current_comm_df['shipping_to_site_cost'], errors='coerce').fillna(0))
+            if business_logic.excess_deducts_from_sales((year_ad, month_num)):    # EXP-0006/0174 เป็นค่ารถตั้งแต่รอบ พ.ย. 2569
+                _po_ship = _po_ship + pd.to_numeric(self.current_comm_df['po_transport_item_cost'], errors='coerce').fillna(0)
             shipping_diff = (_po_ship - _so_ship).clip(lower=0).sum()  # เอาเฉพาะ row ที่ PO > SO
             shipping_deduction = (shipping_diff / 0.2) * 0.0175 if shipping_diff > 0 else 0.0
             total_so_shipping = _so_ship.sum()

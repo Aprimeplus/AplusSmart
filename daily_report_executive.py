@@ -21,7 +21,7 @@ from canvas_board import BoardCanvas, clean_text
 import daily_report_sales as drs
 import commission_cycle as cc
 import report_filter as rf
-from daily_report_sales import load_scope, sold_between, LEVEL_STYLE, _SQL_TARGETS, _cycle_start, _fmt
+from daily_report_sales import load_scope, sale_group, sold_between, sold_in_cycle, LEVEL_STYLE, _SQL_TARGETS, _cycle_start, _fmt
 from daily_report_purchasing import COLS, UNASSIGNED, _d_label, load_board
 
 WORK_WEEKDAYS = (0, 1, 2, 3, 4, 5)       # จันทร์=0 … เสาร์=5 (ตัดเสาร์ออกถ้าบริษัทไม่ทำงานเสาร์)
@@ -293,9 +293,6 @@ class ExecutiveDailyBoard(CTkFrame):
         CTkLabel(head, text="ภาพรวมผู้บริหาร", font=CTkFont(size=18, weight="bold"), text_color="#111827").pack(
             side="left", padx=(16, 8), pady=10)
         CTkLabel(head, text="Daily Report · ยอดขาย & จัดซื้อ", font=CTkFont(size=12), text_color="#6B7280").pack(side="left")
-        # เอาป้ายนี้ออกเมื่อกระทบยอดกับ Excel ครบแล้ว (DEV-SPEC-RISK-6911-001 เฟส 0)
-        CTkLabel(head, text="ตัวเลขรอตรวจสอบ", font=CTkFont(size=11, weight="bold"), text_color="#92400E",
-                 fg_color="#FEF3C7", corner_radius=6).pack(side="left", padx=10)
         CTkButton(head, text="Export Excel", width=110, fg_color="white", text_color="#111827", border_width=1,
                   border_color="#D1D5DB", hover_color="#F3F4F6", command=self.export_excel).pack(side="right", padx=(6, 14))
         CTkButton(head, text="🔄 ดึงข้อมูลล่าสุด", width=130, fg_color="#1D4ED8", hover_color="#1E40AF",
@@ -400,9 +397,13 @@ class ExecutiveDailyBoard(CTkFrame):
             self.df, self._stale_hidden = load_scope(self.pg_engine, today)      # "ณ ตอนนี้" ไม่ขึ้นกับตัวกรอง
             self.board_df, _ = load_board(self.pg_engine, today)
 
-            sold = sold_between(self.pg_engine, min(start, d1), rep)
-            self.sold = sold[sold["rec_date"] >= start]       # สะสมรอบคอม
-            self.today_df = sold[sold["rec_date"] >= d1]      # ยอด "ตามช่วง"
+            picked = self.filter.selected_cycle()                    # โหมด "รอบคอม" = นับตามรอบในใบ SO
+            self.sold = sold_in_cycle(self.pg_engine, cyc, start, rep)       # สะสมรอบคอม
+            if picked:
+                self.period_text = "รอบคอม"
+                self.today_df = self.sold
+            else:
+                self.today_df = sold_between(self.pg_engine, d1, rep)        # ยอด "ตามช่วง" (วันที่บิล)
 
             tg = pd.read_sql_query(_SQL_TARGETS, self.pg_engine)
             personal = tg["target"].sum()
@@ -416,7 +417,12 @@ class ExecutiveDailyBoard(CTkFrame):
             self.filter.set_info(rf.range_info(cycles, d1, d2, holidays, personal))
             self.period_target = rf.range_info(cycles, d1, max(rep, d1), holidays, personal)["target"]
 
-            gm = pd.read_sql_query(_SQL_GM, self.pg_engine, params={"d1": start, "d2": min(rep, end)})
+            rnd = cc.round_of(cyc)
+            if rnd:                                                          # GM ใช้ชุด SO เดียวกับยอดสะสม
+                gm = pd.read_sql_query(_SQL_GM.replace("c.bill_date::date BETWEEN %(d1)s AND %(d2)s", drs.ROUND_WHERE),
+                                       self.pg_engine, params={"m": rnd[0], "y": rnd[1]})
+            else:
+                gm = pd.read_sql_query(_SQL_GM, self.pg_engine, params={"d1": start, "d2": min(rep, end)})
             try:
                 cr = pd.read_sql_query(_SQL_COMM_RATE, self.pg_engine)
                 self.comm_rate = commission_rate(zip(cr["sales"], cr["comm"]))
@@ -496,6 +502,7 @@ class ExecutiveDailyBoard(CTkFrame):
 
         today_amt, today_n = float(self.today_df["goods"].sum()), len(self.today_df)
         mtd = float(self.sold["goods"].sum())
+        status = rf.round_status(self.sold)
         dt = self.period_target
         exp = expected_to_date(self.total_target, self.work_days, rep)
         done_days = sum(1 for d in self.work_days if d <= rep)
@@ -513,11 +520,12 @@ class ExecutiveDailyBoard(CTkFrame):
             dict(title=f"ยอดขาย{period} (ก่อน VAT)", big=_fmt(today_amt, 0), color="#111827",
                  bar=(today_amt / dt if dt else None, "#1D4ED8", None),
                  sub=(f"{today_n} SO · {today_amt / dt * 100:.0f}% ของเป้าช่วง ≈ {dt:,.0f}" if dt else f"{today_n} SO · ช่วงนี้ไม่มีเป้า")),
-            dict(title="ยอดสะสมรอบคอม", big=_fmt(mtd, 0), color="#111827",
+            dict(title="ยอดรอบคอม" + ("" if status["final"] else " · ยังไม่สรุป"), big=_fmt(mtd, 0), color="#111827",
                  bar=(mtd / self.total_target if self.total_target else None, "#16A34A" if (self.total_target and mtd >= exp) else "#1D4ED8",
                       (exp / self.total_target) if self.total_target else None),
-                 sub=(f"เป้า {self.total_target / 1e6:.2f} ล้าน · วันทำงานที่ {done_days}/{len(self.work_days)} ควรได้ ≈ {exp / 1e6:.2f} ล้าน"
-                      if self.total_target else "ยังไม่ได้ตั้งเป้า")),
+                 sub=((f"เป้า {self.total_target / 1e6:.2f} ล้าน · ควรได้ ≈ {exp / 1e6:.2f} ล้าน"
+                       if self.total_target else "ยังไม่ได้ตั้งเป้า")
+                      + f"\nHR ตรวจแล้ว {status['checked'] / 1e6:.2f} · รอตรวจ {status['pending'] / 1e6:.2f} ล้าน")),
             dict(title=f"เงินรับ{period} (รวม VAT)", big=_fmt(cash, 0), color="#166534", bar=None,
                  sub=f"{self.cash['n']} SO · งวดแรก {self.cash['p1']:,.0f} · งวดหลัง {self.cash['p2']:,.0f}"),
             dict(title="ค้างชำระ · ณ ตอนนี้", big=_fmt(float(owe["outstanding"].sum()) if len(owe) else 0.0, 0), color="#B45309", bar=None,
@@ -755,7 +763,7 @@ class ExecutiveDailyBoard(CTkFrame):
         start, end = self.cyc_start, self.cyc_end
         bg = self._card(x, y, w, 10)
         bc.text(x + S(16), y + S(14), f"ยอดขายรายวัน · รอบ {start.day} {_TH[start.month]} – {end.day} {_TH[end.month]}", size=13, bold=True)
-        bc.text(x + w - S(16), y + S(18), "เส้นประ = เป้าวัน · แท่งสีเทา = ยอดจริงรายวัน · แท่งสีน้ำเงิน = วันที่รายงาน", size=8,
+        bc.text(x + w - S(16), y + S(18), "SO ของรอบ วางตามวันที่บิล (บิลนอกช่วงไม่แสดงในกราฟ) · เส้นประ = เป้าวัน · น้ำเงิน = วันที่รายงาน", size=8,
                 fill="#6B7280", anchor="ne")
         days = []
         d = start
@@ -802,7 +810,7 @@ class ExecutiveDailyBoard(CTkFrame):
             bc.text(x + w / 2, cy, f"{self.period_text}ยังไม่มียอดขาย", size=10, fill="#9CA3AF", anchor="n")
             bottom = cy + S(40)
         else:
-            g = t.groupby("sale_key")["goods"].sum().sort_values(ascending=False)
+            g = t.groupby(t["sale_key"].map(sale_group))["goods"].sum().sort_values(ascending=False)
             total, mx = float(g.sum()), float(g.max())
             for sale, amt in g.items():
                 bc.text(x + S(16), cy, str(sale), size=10, bold=True)
@@ -830,7 +838,8 @@ class ExecutiveDailyBoard(CTkFrame):
             ("ช่วงที่เลือก", f"{_thai_date(d1)} – {_thai_date(d2)}"),
             (f"ยอดขาย{self.period_text} (ก่อน VAT)", float(self.today_df["goods"].sum())),
             ("เป้าของช่วง (ถึงวันรายงาน)", dt),
-            ("ยอดสะสมรอบคอม", float(self.sold["goods"].sum())),
+            ("ยอดรอบคอม (ตามรอบในใบ SO)", float(self.sold["goods"].sum())),
+            ("สถานะยอดรอบคอม", rf.status_text(rf.round_status(self.sold))),
             ("เป้ารวม", self.total_target),
             ("ยอดที่ควรได้ถึงวันนี้ (ตามวันทำงาน)", exp),
             (f"เงินรับ{self.period_text} (รวม VAT)", self.cash["p1"] + self.cash["p2"]),
@@ -852,9 +861,11 @@ class ExecutiveDailyBoard(CTkFrame):
             "D-x": todo["n"].apply(lambda n: _d_label(int(n))),
         })
         daily = self.sold.groupby("rec_date")["goods"].sum().reset_index().rename(columns={"rec_date": "วันที่", "goods": "ยอดจอง"})
-        by_sale = (pd.DataFrame({f"ยอด{self.period_text}": self.today_df.groupby("sale_key")["goods"].sum(),
-                                 "ยอดสะสมรอบเดือน": self.sold.groupby("sale_key")["goods"].sum(),
-                                 "จำนวน SO ในรอบ": self.sold.groupby("sale_key")["so_number"].count()})
+        period = self.today_df.assign(sale_key=self.today_df["sale_key"].map(sale_group))
+        in_round = self.sold.assign(sale_key=self.sold["sale_key"].map(sale_group))
+        by_sale = (pd.DataFrame({f"ยอด{self.period_text}": period.groupby("sale_key")["goods"].sum(),
+                                 "ยอดสะสมรอบเดือน": in_round.groupby("sale_key")["goods"].sum(),
+                                 "จำนวน SO ในรอบ": in_round.groupby("sale_key")["so_number"].count()})
                    .fillna(0).rename_axis("เซลส์").reset_index().sort_values("ยอดสะสมรอบเดือน", ascending=False))
         # รายใบที่ประกอบเป็นตัวเลขบนการ์ด (ยอดรวมของชีตต้องเท่ากับการ์ด)
         sold_out = so_detail_sheet(self.sold)

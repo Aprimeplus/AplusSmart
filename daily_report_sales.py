@@ -69,7 +69,7 @@ SELECT DISTINCT ON (c.so_number) c.so_number, c.sale_key, COALESCE(c.sales_servi
        __DATE__ AS rec_date, c.customer_name, c.status, COALESCE(c.difference_amount, 0) AS diff,
        COALESCE(c.cutting_drilling_fee, 0) + COALESCE(c.other_service_fee, 0) AS service,
        COALESCE(c.shipping_cost, 0) + COALESCE(c.relocation_cost, 0) AS ship,
-       COALESCE(c.total_payment_amount, 0) AS paid
+       COALESCE(c.total_payment_amount, 0) AS paid, c.payout_id
 FROM commissions c
 WHERE c.is_active = 1
   AND c.status NOT IN (__EXCL__)
@@ -91,6 +91,22 @@ def sold_between(engine, d1, d2, basis="วันเปิด SO"):
     sold["rec_date"] = pd.to_datetime(sold["rec_date"]).dt.date
     return sold
 
+ROUND_WHERE = "c.commission_month = %(m)s AND c.commission_year = %(y)s"
+
+
+def sold_in_cycle(engine, cycle, start, end):
+    """SO ของรอบคอม = ใบที่ระบุรอบค่าคอมเดือนนั้นในใบ SO (ไม่ว่าบิลวันไหน) ; ช่วงพิเศษ/ไม่มีรอบ นับตามวันที่บิล start–end"""
+    rnd = cc.round_of(cycle)
+    if rnd is None:
+        return sold_between(engine, start, end)
+    sql = _SQL_SOLD_TEMPLATE.replace("__DATE__ BETWEEN %(d1)s AND %(d2)s", ROUND_WHERE).replace(
+        "__DATE__", DATE_BASIS["วันเปิด SO"])
+    sold = pd.read_sql_query(sql, engine, params={"m": rnd[0], "y": rnd[1]})
+    sold["goods"] = pd.to_numeric(sold["goods"], errors="coerce").fillna(0.0)
+    sold["rec_date"] = pd.to_datetime(sold["rec_date"]).dt.date
+    return sold
+
+
 _SQL_TARGETS = "SELECT sale_key, sale_name, COALESCE(sales_target, 0) AS target FROM sales_users WHERE role = 'Sale' AND status = 'Active'"
 
 
@@ -111,6 +127,21 @@ def cycle_start(engine, rep):
 
 def _fmt(x, dec=2):
     return f"{x:,.{dec}f}"
+
+
+# เซลส์ที่นับรวมกันเป็นแถวเดียว (ตรงกับ PERSON_MERGE ของกราฟเป้าการขาย ใน sales_target_widget.py)
+SALE_GROUPS = {"VOW-S": "VOW (S+P)", "VOW-P": "VOW (S+P)"}
+
+
+def sale_group(sale_key):
+    return SALE_GROUPS.get(sale_key, sale_key)
+
+
+def total_row(rows):
+    """แถวรวมของ Scoreboard — เฉลี่ย/บิล คิดจากยอดรวม ÷ จำนวนบิลรวม (ไม่ใช่เฉลี่ยของค่าเฉลี่ย)"""
+    total = {k: sum(r[k] for r in rows) for k in ("cnt", "amt", "mtd", "outstanding", "pending_po")}
+    total["avg"] = total["amt"] / total["cnt"] if total["cnt"] else 0.0
+    return total
 
 
 def risk_reasons(r):
@@ -187,6 +218,7 @@ class SalesDailyBoard(CTkFrame):
         self._stale_hidden = 0
         self.ref = date.today()                     # วันอ้างอิงของยอดสะสมรอบคอม
         self.period_text = "วันนี้"
+        self.acc_name = "สะสมรอบคอม"
         self.cycles, self.holidays = [], []
         self.chip = "all"
         self.sale_pick = None                      # เซลส์ที่คลิกจาก Scoreboard เพื่อกรองรายการ
@@ -250,8 +282,15 @@ class SalesDailyBoard(CTkFrame):
             hol = pd.read_sql_query("SELECT holiday_date FROM company_holidays", self.pg_engine)
             self.holidays = [pd.Timestamp(x).date() for x in hol["holiday_date"]]
             self._acc_start = cycle_start(self.pg_engine, rep)
-            self.mtd_df = sold_between(self.pg_engine, self._acc_start, rep)
-            self.today_df = sold_between(self.pg_engine, d1, d2, self.basis_var.get())   # ยอด "ตามช่วง"
+            picked = self.filter.selected_cycle()                    # โหมด "รอบคอม" = นับตามรอบในใบ SO
+            cycle = picked or cc.find_cycle(self.cycles, rep)
+            self.acc_name = f"รอบคอม {cycle['name_th']}" if cycle else "สะสมรอบคอม"
+            self.mtd_df = sold_in_cycle(self.pg_engine, cycle, self._acc_start, rep)
+            if picked:
+                self.period_text = "รอบคอม"
+                self.today_df = self.mtd_df
+            else:
+                self.today_df = sold_between(self.pg_engine, d1, d2, self.basis_var.get())   # ยอด "ตามช่วง"
             self.targets = pd.read_sql_query(_SQL_TARGETS, self.pg_engine)
 
             sales = sorted({s for s in self.df["sale_key"].dropna()} | set(self.today_df["sale_key"].dropna()))
@@ -304,11 +343,25 @@ class SalesDailyBoard(CTkFrame):
         info["source"] = info["source"].replace("ผลรวมเป้ารายคน", f"เป้าส่วนตัว {s}")
         return info
 
+    def _score_sheet(self):
+        s = self._active_sale()
+        pick = lambda x: x if (s is None or x.empty) else x[x["sale_key"] == s]
+        period, acc = pick(self.today_df), pick(self.mtd_df)
+        if s is None:
+            period = period.assign(sale_key=period["sale_key"].map(sale_group))
+            acc = acc.assign(sale_key=acc["sale_key"].map(sale_group))
+        t = pd.DataFrame({f"SO {self.period_text}": period.groupby("sale_key")["so_number"].count(),
+                          f"ยอด{self.period_text}": period.groupby("sale_key")["goods"].sum(),
+                          "ยอดสะสมรอบคอม": acc.groupby("sale_key")["goods"].sum()}).fillna(0)
+        t = t.sort_values(f"ยอด{self.period_text}", ascending=False)
+        t.loc["รวม"] = t.sum()
+        return t.rename_axis("เซลส์").reset_index()
+
     def _summary(self):
         s = self._active_sale()
         pick = lambda x: x if (s is None or x.empty) else x[x["sale_key"] == s]
-        span = f"{self._acc_start.strftime('%d/%m')}–{self.ref.strftime('%d/%m')}"
-        return rf.summary_table(pick(self.mtd_df), pick(self.today_df), f"สะสมรอบคอม ({span})", self.period_text)
+        table = rf.summary_table(pick(self.mtd_df), pick(self.today_df), self.acc_name, self.period_text)
+        return table.iloc[:1] if self.filter.selected_cycle() else table      # โหมดรอบคอมสองแถวเหมือนกัน แสดงแถวเดียว
 
     # ---------------------------------------------------------------- render
     def render(self):
@@ -326,7 +379,7 @@ class SalesDailyBoard(CTkFrame):
         y = self._draw_list(M, y, W - 2 * M)
         bc.set_height(y + M)
         rep = self._report_date()
-        txt = f"รายงาน ณ {rep.day:02d}/{rep.month:02d}/{rep.year + 543} · รอบสะสมเริ่ม {self._acc_start.strftime('%d/%m')}"
+        txt = f"รายงาน ณ {rep.day:02d}/{rep.month:02d}/{rep.year + 543} · {self.acc_name}"
         if self._stale_hidden:
             txt += f"  |  ไม่แสดงงานเปิดที่เลยกำหนดเกิน {STALE_DAYS} วัน {self._stale_hidden} รายการ"
         self.note_lbl.configure(text=txt)
@@ -348,7 +401,9 @@ class SalesDailyBoard(CTkFrame):
         bc = self.board
         S = bc.S
         bg = self._card_bg(x, y, w)
-        cy = self._card_header(x, y, w, "สรุปยอด", f"ตามช่วง · กรองตาม{self.basis_var.get()} (แถวสะสมใช้วันเปิด SO)")
+        basis = ("นับตามรอบค่าคอมที่ระบุในใบ SO" if self.filter.selected_cycle()
+                 else f"ช่วงที่เลือกกรองตาม{self.basis_var.get()} · แถวรอบคอมนับตามรอบในใบ SO")
+        cy = self._card_header(x, y, w, "สรุปยอด", basis)
         if self.mtd_df.columns.empty:
             bc.set_rrect(bg, x, y, x + w, cy + S(30), r=S(12))
             return cy + S(30)
@@ -370,6 +425,12 @@ class SalesDailyBoard(CTkFrame):
                 bc.text(inner_x + first + cw * (i + 1) - S(6), cy + S(4), text, size=11, anchor="ne")
             cy = max(cy + S(34), label_bb[3] + S(10))       # จอแคบชื่อแถวขึ้น 2 บรรทัด
             bc.line(inner_x, cy - S(4), inner_x + inner_w, cy - S(4), fill="#F3F4F6")
+        s = self._active_sale()
+        acc = self.mtd_df if (s is None or self.mtd_df.empty) else self.mtd_df[self.mtd_df["sale_key"] == s]
+        st = rf.round_status(acc)
+        bc.text(inner_x, cy + S(2), f"{self.acc_name}: {rf.status_text(st)}", size=10, bold=True,
+                fill="#166534" if st["final"] else "#B45309")
+        cy += S(22)
         bc.text(inner_x, cy + S(2), "รวมทั้งบิล = (ค่าสินค้า + ค่าส่ง/ตัด/เจาะ) × 1.07 · ชำระแล้ว/ค้างชำระ คือสถานะปัจจุบันของบิลในแถวนั้น",
                 size=9, fill="#6B7280")
         bottom = cy + S(28)
@@ -381,21 +442,26 @@ class SalesDailyBoard(CTkFrame):
         bc = self.board
         S = bc.S
         bg = self._card_bg(x, y, w)
-        cy = self._card_header(x, y, w, f"Scoreboard เซลส์ · {self.period_text} & รอบคอม", f"เรียงตามยอด{self.period_text} · คลิกชื่อเพื่อกรองรายการ SO ด้านล่าง")
-        sales = set(self.today_df["sale_key"].dropna()) | set(self.df["sale_key"].dropna())
+        cy = self._card_header(x, y, w, f"Scoreboard เซลส์ · {self.acc_name if self.filter.selected_cycle() else self.period_text + ' & รอบคอม'}", f"เรียงตามยอด{self.period_text} · คลิกชื่อเพื่อกรองรายการ SO ด้านล่าง")
+        sales = (set(self.today_df["sale_key"].dropna()) | set(self.df["sale_key"].dropna())
+                 | set(self.mtd_df["sale_key"].dropna()))
         if self.locked_sale:
             sales = {self.locked_sale}
         elif self._active_sale():
             sales = {self._active_sale()}
         tgt = dict(zip(self.targets["sale_key"], self.targets["target"])) if not self.targets.empty else {}
         rows = []
-        for s in sales:
-            t = self.today_df[self.today_df["sale_key"] == s]
-            m = self.mtd_df[self.mtd_df["sale_key"] == s]
-            d = self.df[self.df["sale_key"] == s]
+        # เลือกเซลส์รายคนอยู่ → แสดงเฉพาะคนนั้น ; ดูทั้งหมด → รวมกลุ่ม
+        group = (lambda k: k) if self._active_sale() else sale_group
+        of_group = lambda frame, g: frame[frame["sale_key"].map(group) == g] if len(frame) else frame
+        for s in {group(k) for k in sales}:
+            t = of_group(self.today_df, s)
+            m = of_group(self.mtd_df, s)
+            d = of_group(self.df, s)
             cnt, amt = len(t), float(t["goods"].sum())
             rows.append({"sale": s, "cnt": cnt, "amt": amt, "avg": (amt / cnt) if cnt else 0.0,
-                         "mtd": float(m["goods"].sum()), "target": float(tgt.get(s, 0) or 0),
+                         "mtd": float(m["goods"].sum()),
+                         "target": float(sum((v or 0) for k, v in tgt.items() if group(k) == s)),
                          "outstanding": float(d["outstanding"].sum()),
                          "pending_po": int(d["status"].isin(["Pending PU", "PO In Progress"]).sum())})
         rows.sort(key=lambda r: (-r["amt"], -r["pending_po"], r["sale"]))
@@ -444,8 +510,25 @@ class SalesDailyBoard(CTkFrame):
                      "#166534" if n == 0 else ("#C2410C" if n <= 2 else "#B91C1C"), size=10, anchor="ne", padx=10, pady=2)
             cy += rh
             bc.line(inner_x, cy - S(4), inner_x + inner_w, cy - S(4), fill="#F3F4F6")
+        if len(rows) > 1:
+            total = total_row(rows)
+            cyc = cc.find_cycle(self.cycles, self.ref)
+            company = (cyc or {}).get("company_target")
+            target = company or sum(r["target"] for r in rows)
+            bc.rrect(inner_x, cy, inner_x + inner_w, cy + S(34), r=S(8), fill="#E0E7FF")
+            bc.text(cols[0][0] + S(6), cy + S(8), "รวม", size=11, bold=True)
+            for ci, val in ((1, str(total["cnt"])), (2, _fmt(total["amt"], 0)), (3, _fmt(total["avg"], 0)),
+                            (4, _fmt(total["mtd"], 0)), (6, _fmt(total["outstanding"], 0)), (7, str(total["pending_po"]))):
+                bc.text(cols[ci][1] - S(6), cy + S(8), val, size=11, bold=True, anchor="ne")
+            bx0, bx1 = cols[5][0] + S(6), cols[5][1] - S(6)
+            if target:
+                pct = total["mtd"] / target
+                bc.bar(bx0, cy + S(13), (bx1 - bx0) - S(190), S(8), pct, color="#16A34A" if pct >= 1 else "#1D4ED8")
+                note = f"{pct * 100:.0f}% ของ{'เป้าบริษัท' if company else 'เป้ารวม'} {target / 1e6:.2f} ล้าน"
+                bc.text(bx1, cy + S(8), note, size=10, bold=True, anchor="ne")
+            cy += S(40)
         _, bb = bc.text(inner_x, cy + S(2),
-                        f"ยอดจอง = SO ที่บันทึกและผ่านการอนุมัติแล้ว (ไม่รวมยกเลิก/ถูกตีกลับ/รออนุมัติ) นับตั้งแต่ {self._acc_start.strftime('%d/%m')} · "
+                        f"ยอดจอง = SO ของ{self.acc_name} ตามที่ระบุในใบ SO (ไม่รวมยกเลิก/ถูกตีกลับ/รออนุมัติ) · "
                         "% เป้าเดือน = ยอดจอง MTD ÷ เป้าของเซลส์ · ไม่ใช่ยอดวัดเป้า KPI (ดูที่ Sale Revenue Report ซึ่งวัดจากใบจ่ายค่าคอม)",
                         size=9, fill="#6B7280", width=inner_w)
         bottom = bb[3] + S(12)
@@ -513,7 +596,7 @@ class SalesDailyBoard(CTkFrame):
     def _list_base(self):
         base = self._scope_df()
         if self.sale_pick and len(base):
-            base = base[base["sale_key"] == self.sale_pick]
+            base = base[(base["sale_key"] == self.sale_pick) | (base["sale_key"].map(sale_group) == self.sale_pick)]
         return base
 
     def _draw_list(self, x, y, w):
@@ -673,6 +756,7 @@ class SalesDailyBoard(CTkFrame):
                 })
                 with pd.ExcelWriter(path, engine="openpyxl") as xw:
                     self._summary().to_excel(xw, index=False, sheet_name="สรุปยอด")
+                    self._score_sheet().to_excel(xw, index=False, sheet_name="รายเซลส์")
                     detail.to_excel(xw, index=False, sheet_name="SO ตามช่วง")
                     out.to_excel(xw, index=False, sheet_name="รายการ SO ณ ตอนนี้")
                     for ws in xw.sheets.values():

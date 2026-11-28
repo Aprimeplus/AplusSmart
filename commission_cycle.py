@@ -58,6 +58,15 @@ def load_cycles(engine):
     return out
 
 
+def round_of(cycle):
+    """(เดือน, ปี ค.ศ.) ของรอบค่าคอมที่ระบุในใบ SO (commissions.commission_month/year)
+    ช่วงพิเศษไม่มีช่องรอบในใบ SO → None (นับตามวันที่แทน)"""
+    if not cycle or cycle["cycle_type"] != NORMAL:
+        return None
+    year_be, month = cycle["cycle_key"].split("-")
+    return int(month), int(year_be) - 543
+
+
 def target_for(cycle, personal_total):
     """(เป้า, ที่มา) ของรอบ — เป้าบริษัทถ้าตั้งไว้ · ช่วงพิเศษไม่มีเป้า · ยังไม่ตั้ง ใช้ผลรวมเป้ารายคน (แบบเดิม)"""
     if cycle:
