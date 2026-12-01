@@ -481,7 +481,8 @@ class AppContainer(CTk):
                     # อัปเดตสถานะ commissions ที่เกี่ยวข้อง (ถ้าต้องการ)
                     affected_so_numbers = tuple(set(po['so_number'] for po in overdue_pos))
                     if affected_so_numbers:
-                        cursor.execute("UPDATE commissions SET status = 'PO Sent' WHERE so_number IN %s", (affected_so_numbers,))
+                        cursor.execute("UPDATE commissions SET status = 'PO Sent' WHERE so_number IN %s "
+                                       "AND is_active = 1 AND status = 'PO In Progress'", (affected_so_numbers,))
 
                     # สร้าง Notification (เหมือนเดิม)
                     cursor.execute("SELECT sale_key FROM sales_users WHERE role = 'Purchasing Manager' AND status = 'Active'")

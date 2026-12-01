@@ -257,6 +257,7 @@ def export_commission_details_to_excel(parent_window, pg_engine, sale_key, sale_
 # --- END: ฟังก์ชันใหม่ ---
 
 import json
+import business_logic
 import psycopg2.extras # <--- อาจจะต้องเพิ่ม import นี้ ถ้ายังไม่มี
 
 def export_payout_so_list_to_excel(parent_window, app_container, payout_id):
@@ -298,7 +299,9 @@ def export_payout_so_list_to_excel(parent_window, app_container, payout_id):
                 final_sales_amount,     -- ยอดขายสุทธิ
                 final_cost_amount,      -- ต้นทุน
                 cost_multiplier,        -- ตัวคูณต้นทุน
-                difference_amount       -- ส่วนต่าง
+                difference_amount,      -- ส่วนต่าง
+                brokerage_fee,
+                brokerage_vat_option
             FROM commissions
             WHERE id IN ({placeholders})
         """
@@ -318,6 +321,8 @@ def export_payout_so_list_to_excel(parent_window, app_container, payout_id):
         
         # คำนวณกำไร (Profit) สูตร: (ยอดขายสินค้า - (ต้นทุน * ตัวคูณ)) + ส่วนต่าง
         profit = (sales_product_only - (final_cost * multiplier)) + diff_amt
+        if business_logic.brokerage_deducts_from_profit((log_data['commission_year'], log_data['commission_month'])):
+            profit = profit - business_logic.brokerage_cost(df)
         # ต้นทุนรวมที่ใช้เทียบ (หลังคูณตัวคูณแล้ว) — ใช้เป็นตัวหารของ Mark up %
         total_cost_used = final_cost * multiplier
 

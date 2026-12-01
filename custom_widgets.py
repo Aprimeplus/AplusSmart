@@ -30,8 +30,13 @@ class NumericEntry(ctk.CTkEntry):
             self.configure(border_color=self.error_border_color)
 
 class DateSelector(ctk.CTkFrame):
-    def __init__(self, master, dropdown_style=None, **kwargs):
+    """allow_empty=True : เริ่มต้นและค่าว่างแสดง "-" (get_date คืน None) ; False : เริ่มที่วันนี้เหมือนเดิม"""
+    EMPTY = "-"
+
+    def __init__(self, master, dropdown_style=None, allow_empty=False, **kwargs):
         super().__init__(master, fg_color="transparent", **kwargs)
+        self.allow_empty = allow_empty
+        blank = [self.EMPTY] if allow_empty else []
         self.day_var = tk.StringVar()
         self.month_var = tk.StringVar()
         self.year_var = tk.StringVar()
@@ -39,17 +44,21 @@ class DateSelector(ctk.CTkFrame):
         
         style = dropdown_style if dropdown_style is not None else {}
         
-        self.day_menu = ctk.CTkOptionMenu(self, variable=self.day_var, width=65, **style)
-        self.month_menu = ctk.CTkOptionMenu(self, variable=self.month_var, values=self.thai_months, width=80, command=lambda _: self._update_days(), **style)
+        self.day_menu = ctk.CTkOptionMenu(self, variable=self.day_var, width=65,
+                                          values=blank + [f"{d:02d}" for d in range(1, 32)], command=self._on_pick, **style)
+        self.month_menu = ctk.CTkOptionMenu(self, variable=self.month_var, values=blank + self.thai_months, width=80, command=self._on_pick, **style)
         now = datetime.now()
         current_be_year = now.year + 543
-        self.year_menu = ctk.CTkOptionMenu(self, variable=self.year_var, values=[str(y) for y in range(current_be_year - 2, current_be_year + 5)], width=75, command=lambda _: self._update_days(), **style)
+        self.year_menu = ctk.CTkOptionMenu(self, variable=self.year_var, values=blank + [str(y) for y in range(current_be_year - 2, current_be_year + 5)], width=75, command=self._on_pick, **style)
         
         self.day_menu.pack(side="left", padx=(0, 2))
         self.month_menu.pack(side="left", padx=2)
         self.year_menu.pack(side="left", padx=(2, 0))
         
-        self._set_to_today()
+        if allow_empty:
+            self.clear()
+        else:
+            self._set_to_today()
         self.month_var.trace_add("write", self._update_days)
         self.year_var.trace_add("write", self._update_days)
 
@@ -62,12 +71,35 @@ class DateSelector(ctk.CTkFrame):
             thai_month_map["ก.พ."] = 29 if is_leap else 28
             max_days = thai_month_map.get(self.month_var.get(), 31)
             current_day = self.day_var.get()
-            self.day_menu.configure(values=[f"{d:02d}" for d in range(1, max_days + 1)])
+            blank = [self.EMPTY] if self.allow_empty else []
+            self.day_menu.configure(values=blank + [f"{d:02d}" for d in range(1, max_days + 1)])
             if current_day and int(current_day) > max_days:
                 self.day_var.set(f"{max_days:02d}")
             elif not current_day:
                 self.day_var.set("01")
         except Exception: return
+
+    def clear(self):
+        for var in (self.day_var, self.month_var, self.year_var):
+            var.set(self.EMPTY)
+
+    def _on_pick(self, value):
+        """ผู้ใช้เลือกจากเมนู: เลือก "-" = ล้างทั้งวันที่ ; เลือกบางช่อง = เติมเดือน/ปีปัจจุบันให้ (วันต้องเลือกเอง)"""
+        if self.allow_empty:
+            if value == self.EMPTY:
+                self.clear()
+                return
+            now = datetime.now()
+            if self.month_var.get() == self.EMPTY:
+                self.month_var.set(self.thai_months[now.month - 1])
+            if self.year_var.get() == self.EMPTY:
+                self.year_var.set(str(now.year + 543))
+        self._update_days()
+
+    def is_partial(self):
+        """เลือกไว้บางช่อง (เช่น มีเดือนแต่ไม่มีวัน)"""
+        parts = [var.get() for var in (self.day_var, self.month_var, self.year_var)]
+        return self.EMPTY in parts and any(p != self.EMPTY for p in parts)
 
     def _set_to_today(self):
         now = datetime.now()
@@ -82,12 +114,15 @@ class DateSelector(ctk.CTkFrame):
             day = self.day_var.get()
             month = thai_month_map_to_num.get(self.month_var.get())
             year = int(self.year_var.get()) - 543
-            if not day or not month or not year: return None
+            if not day or day == self.EMPTY or not month or not year: return None
             return f"{year}-{month}-{day}"
         except (ValueError, TypeError, KeyError): return None
 
     def set_date(self, date_obj):
-        if date_obj is None or pd.isna(date_obj) or not hasattr(date_obj, 'strftime'): return
+        if date_obj is None or pd.isna(date_obj) or not hasattr(date_obj, 'strftime'):
+            if self.allow_empty:
+                self.clear()       # ไม่มีวันที่ = ว่าง ห้ามค้างค่าของรายการก่อนหน้า
+            return
         thai_months_rev = {"01": "ม.ค.", "02": "ก.พ.", "03": "มี.ค.", "04": "เม.ย.", "05": "พ.ค.", "06": "มิ.ย.", "07": "ก.ค.", "08": "ส.ค.", "09": "ก.ย.", "10": "ต.ค.", "11": "พ.ย.", "12": "ธ.ค."}
         self.day_var.set(date_obj.strftime("%d"))
         self.month_var.set(thai_months_rev.get(date_obj.strftime("%m"), ""))

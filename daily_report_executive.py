@@ -391,14 +391,15 @@ class ExecutiveDailyBoard(CTkFrame):
             self.ref = rep
             self.period_text = rf.period_label(d1, d2)
             cycles = self.filter.cycles = cc.load_cycles(self.pg_engine)
-            cyc = cc.find_cycle(cycles, rep)                 # ตารางรอบคอม ; ไม่มี = วิธีเดิม
+            picked = self.filter.selected_cycle()            # โหมด "รอบคอม" = นับตามรอบในใบ SO
+            # โหมดช่วงวันที่: ยอดรอบคอมยึดรอบที่ช่วงครอบวันมากที่สุด ; ไม่มีตารางรอบคอม = วิธีเดิม
+            cyc = picked or cc.dominant_cycle(cycles, min(d1, rep), rep)
             start, end = (cyc["start_date"], cyc["end_date"]) if cyc else cycle_bounds(rep)
             self.cyc_start, self.cyc_end = start, end
             self.df, self._stale_hidden = load_scope(self.pg_engine, today)      # "ณ ตอนนี้" ไม่ขึ้นกับตัวกรอง
             self.board_df, _ = load_board(self.pg_engine, today)
 
-            picked = self.filter.selected_cycle()                    # โหมด "รอบคอม" = นับตามรอบในใบ SO
-            self.sold = sold_in_cycle(self.pg_engine, cyc, start, rep)       # สะสมรอบคอม
+            self.sold = sold_in_cycle(self.pg_engine, cyc, start, min(rep, end))       # สะสมรอบคอม
             if picked:
                 self.period_text = "รอบคอม"
                 self.today_df = self.sold

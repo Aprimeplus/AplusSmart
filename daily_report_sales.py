@@ -219,6 +219,7 @@ class SalesDailyBoard(CTkFrame):
         self.ref = date.today()                     # วันอ้างอิงของยอดสะสมรอบคอม
         self.period_text = "วันนี้"
         self.acc_name = "สะสมรอบคอม"
+        self.cycle = None
         self.cycles, self.holidays = [], []
         self.chip = "all"
         self.sale_pick = None                      # เซลส์ที่คลิกจาก Scoreboard เพื่อกรองรายการ
@@ -281,11 +282,14 @@ class SalesDailyBoard(CTkFrame):
             self.cycles = self.filter.cycles = cc.load_cycles(self.pg_engine)
             hol = pd.read_sql_query("SELECT holiday_date FROM company_holidays", self.pg_engine)
             self.holidays = [pd.Timestamp(x).date() for x in hol["holiday_date"]]
-            self._acc_start = cycle_start(self.pg_engine, rep)
             picked = self.filter.selected_cycle()                    # โหมด "รอบคอม" = นับตามรอบในใบ SO
-            cycle = picked or cc.find_cycle(self.cycles, rep)
+            # โหมดช่วงวันที่: แถวรอบคอมยึดรอบที่ช่วงครอบวันมากที่สุด
+            cycle = picked or cc.dominant_cycle(self.cycles, min(d1, rep), rep)
+            self.cycle = cycle
+            self._acc_start = cycle["start_date"] if cycle else _cycle_start(rep)
             self.acc_name = f"รอบคอม {cycle['name_th']}" if cycle else "สะสมรอบคอม"
-            self.mtd_df = sold_in_cycle(self.pg_engine, cycle, self._acc_start, rep)
+            self.mtd_df = sold_in_cycle(self.pg_engine, cycle, self._acc_start,
+                                        min(rep, cycle["end_date"]) if cycle else rep)
             if picked:
                 self.period_text = "รอบคอม"
                 self.today_df = self.mtd_df
@@ -512,8 +516,7 @@ class SalesDailyBoard(CTkFrame):
             bc.line(inner_x, cy - S(4), inner_x + inner_w, cy - S(4), fill="#F3F4F6")
         if len(rows) > 1:
             total = total_row(rows)
-            cyc = cc.find_cycle(self.cycles, self.ref)
-            company = (cyc or {}).get("company_target")
+            company = (self.cycle or {}).get("company_target")
             target = company or sum(r["target"] for r in rows)
             bc.rrect(inner_x, cy, inner_x + inner_w, cy + S(34), r=S(8), fill="#E0E7FF")
             bc.text(cols[0][0] + S(6), cy + S(8), "รวม", size=11, bold=True)

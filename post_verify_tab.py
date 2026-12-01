@@ -18,6 +18,7 @@ EVENT_SHORT = {
     'PO_EDITED_AFTER_VERIFY': 'แก้ PO หลัง HR ตรวจ → รอตรวจใหม่',
     'PO_EDITED_AFTER_PAID':   'แก้ PO หลังจ่ายแล้ว',
     'SO_EDITED_AFTER_VERIFY': 'แก้ SO หลัง HR ตรวจ → รอตรวจใหม่',
+    'PO_EDITED_BY_DIRECTOR':  'กรรมการแก้ PO (สถานะไม่เปลี่ยน)',
 }
 VERIFY_TYPES = ('PO_AFTER_VERIFY', 'PO_EDITED_AFTER_VERIFY', 'SO_EDITED_AFTER_VERIFY')
 # แสดง SO ตกค้างเฉพาะช่วงล่าสุด — ข้อมูลค้างเก่าตั้งแต่ยุคที่ระบบยังไม่ดี (เช่น ปี 2568) ไม่ใช่ SO ที่ตกหล่นจริงตอนนี้
@@ -243,6 +244,7 @@ EVENT_PLAIN = {
     'SO_EDITED_AFTER_VERIFY': 'เซลส์แก้ SO หลัง HR ตรวจ',
     'PO_ADDED_AFTER_PAID':    'แก้ PO หลังจ่ายแล้ว',
     'PO_EDITED_AFTER_PAID':   'แก้ PO หลังจ่ายแล้ว',
+    'PO_EDITED_BY_DIRECTOR':  'กรรมการแก้ PO',
 }
 STATUS_PLAIN = {
     'Pending PU': 'รอจัดซื้อรับงาน',
@@ -263,7 +265,7 @@ def fetch_post_verify_context(engine, so_list, ids, sale_key, year, month, lookb
                (SELECT c.sales_service_amount FROM commissions c
                  WHERE c.so_number = e.so_number AND c.is_active = 1 LIMIT 1) AS sales_amount
         FROM so_post_verify_events e
-        WHERE e.so_number = ANY(%(sos)s) AND (e.sale_key NOT IN ('Sale Center', 'CHARITA-CT') AND EXISTS (SELECT 1 FROM sales_users su_ok WHERE su_ok.sale_key = e.sale_key AND su_ok.status = 'Active'))
+        WHERE e.so_number = ANY(%(sos)s) AND e.event_type <> 'PO_EDITED_BY_DIRECTOR' AND (e.sale_key NOT IN ('Sale Center', 'CHARITA-CT') AND EXISTS (SELECT 1 FROM sales_users su_ok WHERE su_ok.sale_key = e.sale_key AND su_ok.status = 'Active'))
         ORDER BY e.changed_at DESC
     """, engine, params={"sos": so_list})
     stuck = pd.read_sql_query("""

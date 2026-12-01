@@ -22,6 +22,28 @@ def revert_change_request(cursor, req_id, result_by, reason):
         return None
     so_number, orig_id, new_id, sale_key, original_status = req[0], req[1], req[2], req[3], req[4]
 
+    # เซลส์อาจแก้ผ่านทางอื่น (แก้จากประวัติ/ใบที่ถูกตีกลับ) ได้ใบใหม่โดยคำขอนี้ไม่รู้ — ถ้ามีใบใหม่ใช้งานอยู่
+    # ห้ามเปิดใบเก่ากลับมา ไม่งั้น SO ซ้ำ 2 ใบ (เคส SO6911AM078) ให้ปิดคำขอไปเฉยๆ
+    if new_id is None:
+        cursor.execute("""
+            SELECT id FROM commissions
+            WHERE is_active = 1 AND id <> %s AND (original_id = %s OR so_number = %s)
+            ORDER BY id DESC LIMIT 1
+        """, (orig_id, orig_id, so_number))
+        newer = cursor.fetchone()
+        if newer:
+            note = f"มีใบแก้ไขใหม่ (id {newer[0]}) อยู่แล้ว ไม่ย้อนใบเก่า · {reason}"
+            cursor.execute("""
+                UPDATE so_change_requests
+                SET status = 'Completed', new_commission_id = %s, result_by = %s, result_at = NOW(), reject_reason = %s
+                WHERE id = %s
+            """, (newer[0], result_by, note, req_id))
+            cursor.execute("""
+                INSERT INTO audit_log (action, table_name, record_id, user_info, changes, timestamp)
+                VALUES ('SO Change Closed', 'commissions', %s, %s, %s, NOW())
+            """, (newer[0], result_by, f"request #{req_id}: {note}"))
+            return None
+
     if new_id is not None:
         # แถวใหม่ที่เซลส์แก้ไว้: ปิดทิ้ง (เก็บไว้เป็นประวัติ ไม่ลบ)
         cursor.execute("UPDATE commissions SET is_active = 0 WHERE id = %s", (new_id,))
@@ -77,7 +99,7 @@ FIELD_LABELS = {
     'other_service_fee': 'บริการอื่นๆ', 'other_service_fee_vat_option': 'บริการอื่นๆ VAT/เงินสด',
     'relocation_cost': 'ค่าย้าย', 'relocation_cost_vat_option': 'ค่าย้าย VAT/เงินสด',
     'credit_card_fee': 'ค่าธรรมเนียมบัตร', 'credit_card_fee_vat_option': 'ค่าธรรมเนียมบัตร VAT/เงินสด',
-    'transfer_fee': 'ค่าธรรมเนียมโอน', 'coupons': 'คูปอง', 'giveaways': 'ของแถม', 'wht_3_percent': 'หัก ณ ที่จ่าย 3%',
+    'transfer_fee': 'ค่าธรรมเนียมโอน', 'brokerage_fee': 'ค่านายหน้า', 'brokerage_vat_option': 'ค่านายหน้า VAT/เงินสด','coupons': 'คูปอง', 'giveaways': 'ของแถม', 'wht_3_percent': 'หัก ณ ที่จ่าย 3%',
     'payment1_amount': 'ยอดชำระงวด 1', 'payment1_date': 'วันที่ชำระงวด 1', 'payment1_method': 'วิธีชำระงวด 1',
     'payment2_amount': 'ยอดชำระงวด 2', 'payment2_date': 'วันที่ชำระงวด 2', 'payment2_method': 'วิธีชำระงวด 2',
     'total_payment_amount': 'ยอดชำระรวม', 'difference_amount': 'ส่วนต่างยอดชำระ', 'payment_date': 'วันที่ชำระ',

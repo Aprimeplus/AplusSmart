@@ -1839,10 +1839,12 @@ class CommissionApp(CTkFrame):
                     messagebox.showinfo("คำขอไม่พร้อมแล้ว", "คำขอแก้ไข SO นี้ไม่อยู่ในสถานะที่แก้ไขได้แล้ว", parent=self)
                     return False
                 if row[1]:
-                    revert_change_request(cur, req_id, 'system', 'สิทธิ์แก้ไขหมดอายุ (เกิน 7 วัน)')
+                    reverted = revert_change_request(cur, req_id, 'system', 'สิทธิ์แก้ไขหมดอายุ (เกิน 7 วัน)')
                     conn.commit()
+                    # reverted = None คือมีใบแก้ไขใหม่อยู่แล้ว ระบบไม่ได้ย้อนใบเก่า
+                    outcome = "ระบบย้อน SO กลับเป็นค่าเดิมให้แล้ว" if reverted else "SO นี้มีใบแก้ไขใหม่ใช้งานอยู่แล้ว"
                     messagebox.showwarning("สิทธิ์หมดอายุ",
-                                           "สิทธิ์แก้ไข SO นี้หมดอายุแล้ว ระบบย้อน SO กลับเป็นค่าเดิมให้แล้ว\n"
+                                           f"สิทธิ์แก้ไข SO นี้หมดอายุแล้ว {outcome}\n"
                                            "หากต้องการแก้ไขอีก กรุณาส่งคำขอใหม่", parent=self)
                     return False
             conn.rollback()
@@ -2154,6 +2156,10 @@ class CommissionApp(CTkFrame):
         self.other_service_fee_vat_option = tk.StringVar(value="VAT")
         self.shipping_vat_option_var = tk.StringVar(value="VAT")
         self.credit_card_fee_vat_option_var = tk.StringVar(value="VAT")
+        self.brokerage_vat_option_var = tk.StringVar(value="VAT")
+        self.diff_after_brokerage_var = tk.StringVar(value="")
+        self._brokerage_in_total = 0.0   # ค่านายหน้าที่บวกในยอดโอน/ยอดเงินสดบนหน้าจอ (ตอนบันทึกต้องคืนออก)
+        self._brokerage_in_cash = 0.0
 
         self.payment1_method_var = tk.StringVar(value="ชำระสด")
         self.payment2_method_var = tk.StringVar(value="ชำระสด")
@@ -2211,7 +2217,8 @@ class CommissionApp(CTkFrame):
         for var in [
             self.sales_service_vat_option, self.cutting_drilling_fee_vat_option,
             self.other_service_fee_vat_option, self.shipping_vat_option_var,
-            self.credit_card_fee_vat_option_var, self.relocation_vat_option_var
+            self.credit_card_fee_vat_option_var, self.relocation_vat_option_var,
+            self.brokerage_vat_option_var
         ]:
             var.trace_add("write", self._update_final_calculations)
 
@@ -2328,6 +2335,7 @@ class CommissionApp(CTkFrame):
         set_entry_value(self.transfer_fee_entry, data.get('transfer_fee'))
         set_entry_value(self.wht_fee_entry, data.get('wht_3_percent'))
         set_entry_value(self.brokerage_fee_entry, data.get('brokerage_fee'))
+        self.brokerage_vat_option_var.set("CASH" if data.get('brokerage_vat_option') in ("CASH", "NO VAT") else "VAT")
         set_entry_value(self.coupon_value_entry, data.get('coupons'))
         set_entry_value(self.giveaway_vat_entry, data.get('giveaway_vat'))        # 🟢 ของใหม่
         set_entry_value(self.giveaway_no_vat_entry, data.get('giveaway_no_vat'))
@@ -2817,7 +2825,7 @@ class CommissionApp(CTkFrame):
             return
         if grand_total is None:
             try:
-                grand_total = utils.convert_to_float(self.so_grand_total_var.get())
+                grand_total = utils.convert_to_float(self.so_grand_total_var.get()) - self._brokerage_in_total
             except Exception:
                 grand_total = 0.0
         # ใช้ฟังก์ชันเดียวกับที่คำนวณ "ยอดที่ต้องชำระ" จริง — กันข้อความ hint ไม่ตรงกับยอดจริงตอนกรอก
@@ -2938,16 +2946,23 @@ class CommissionApp(CTkFrame):
         
         self.brokerage_fee_entry = NumericEntry(discounts_frame)
         self._add_form_row(discounts_frame, "ค่านายหน้า:", self.brokerage_fee_entry, 1)
+        # ปุ่ม VAT/CASH อยู่บรรทัดใต้ช่องกรอก (กรอบนี้แคบ วางข้างกันแล้วช่องกรอกจะถูกบีบจนหาย)
+        brokerage_option_frame = CTkFrame(discounts_frame, fg_color="transparent")
+        for option in ("VAT", "CASH"):
+            CTkRadioButton(brokerage_option_frame, text=option, variable=self.brokerage_vat_option_var,
+                           value=option, width=70).pack(side="left", padx=(0, 8))
+        # กินเต็มความกว้างกรอบ ไม่งั้นปุ่ม CASH ถูกตัดตกขอบ
+        brokerage_option_frame.grid(row=2, column=0, columnspan=3, padx=15, pady=4, sticky="e")
         
         self.coupon_value_entry = NumericEntry(discounts_frame)
-        self._add_form_row(discounts_frame, "คูปอง:", self.coupon_value_entry, 2)
-        
+        self._add_form_row(discounts_frame, "คูปอง:", self.coupon_value_entry, 3)
+
         # 🟢 [แก้ไข] เปลี่ยนเป็นของแถม 2 รูปแบบ
         self.giveaway_vat_entry = CTkEntry(discounts_frame)
-        self._add_form_row(discounts_frame, "ของแถมใน SO (Vat):", self.giveaway_vat_entry, 3)
-        
+        self._add_form_row(discounts_frame, "ของแถมใน SO (Vat):", self.giveaway_vat_entry, 4)
+
         self.giveaway_no_vat_entry = CTkEntry(discounts_frame)
-        self._add_form_row(discounts_frame, "ของแถมนอก SO (No Vat):", self.giveaway_no_vat_entry, 4)
+        self._add_form_row(discounts_frame, "ของแถมนอก SO (No Vat):", self.giveaway_no_vat_entry, 5)
 
         # --- คอลัมน์ขวา: Delivery Note ---
         delivery_frame = self._create_section_frame(details_container, "Delivery Note")
@@ -2986,10 +3001,10 @@ class CommissionApp(CTkFrame):
         # --- Widget ที่เหลือ ถูกเลื่อนลำดับแถวลงมา ---
         self.date_to_wh_label = CTkLabel(delivery_frame, text="วันที่ย้ายเข้าคลัง:", font=CTkFont(size=14))
         self.date_to_wh_label.grid(row=5, column=0, padx=15, pady=4, sticky="w")
-        self.date_to_wh_selector = DateSelector(delivery_frame, dropdown_style=self.dropdown_style)
+        self.date_to_wh_selector = DateSelector(delivery_frame, dropdown_style=self.dropdown_style, allow_empty=True)
         self.date_to_wh_selector.grid(row=5, column=1, columnspan=2, padx=(10, 15), pady=4, sticky="ew")
 
-        self.date_to_customer_selector = DateSelector(delivery_frame, dropdown_style=self.dropdown_style)
+        self.date_to_customer_selector = DateSelector(delivery_frame, dropdown_style=self.dropdown_style, allow_empty=True)
         self._add_form_row(delivery_frame, "วันที่จัดส่งลูกค้า:", self.date_to_customer_selector, 6)
 
         self.pickup_rego_entry = CTkEntry(delivery_frame)
@@ -3073,7 +3088,7 @@ class CommissionApp(CTkFrame):
         frame = self._create_section_frame(parent, "ค่าจัดส่ง"); frame.pack(fill="x", pady=(0,10)); frame.grid_columnconfigure(1, weight=1)
         self.shipping_cost_entry = NumericEntry(frame); self._add_item_row_with_vat(frame, "ค่าจัดส่ง:", self.shipping_cost_entry, self.shipping_vat_option_var, 1)
         self.shipping_vat_var_display = CTkEntry(frame, textvariable=self.shipping_vat_calc_var, state="readonly", fg_color="gray85"); self._add_form_row(frame, "VAT 7% (ค่าจัดส่ง):", self.shipping_vat_var_display, 2)
-        self.delivery_date_selector = DateSelector(frame, dropdown_style=self.dropdown_style); self._add_form_row(frame, "วันที่จัดส่ง:", self.delivery_date_selector, 3, columnspan=2)
+        self.delivery_date_selector = DateSelector(frame, dropdown_style=self.dropdown_style, allow_empty=True); self._add_form_row(frame, "วันที่จัดส่ง:", self.delivery_date_selector, 3, columnspan=2)
 
         # Warning label — แสดงเมื่อวันที่จัดส่งเกิน cutoff
         self._delivery_cutoff_label = CTkLabel(
@@ -3093,7 +3108,8 @@ class CommissionApp(CTkFrame):
             day_str = self.delivery_date_selector.day_var.get()
             month_str = self.delivery_date_selector.month_var.get()
             year_str = self.delivery_date_selector.year_var.get()
-            if not day_str or not month_str or not year_str:
+            if not day_str or not month_str or not year_str or "-" in (day_str, month_str, year_str):
+                self._delivery_cutoff_label.configure(text="")
                 return
 
             day = int(day_str)
@@ -3180,7 +3196,7 @@ class CommissionApp(CTkFrame):
         self.payment1_method_menu = CTkOptionMenu(payment1_frame, variable=self.payment1_method_var, values=payment_options, width=160, **self.dropdown_style)
         self.payment1_method_menu.pack(side="left", padx=(0,5))
 
-        self.payment1_date_selector = DateSelector(payment1_frame, dropdown_style=self.dropdown_style)
+        self.payment1_date_selector = DateSelector(payment1_frame, dropdown_style=self.dropdown_style, allow_empty=True)
         self.payment1_date_selector.pack(side="left")
 
         self._add_form_row(frame, "1. มัดจำ/ชำระเต็ม:", payment1_frame, 1)
@@ -3198,7 +3214,7 @@ class CommissionApp(CTkFrame):
         self.payment2_method_menu = CTkOptionMenu(payment2_frame, variable=self.payment2_method_var, values=payment_options, width=160, **self.dropdown_style)
         self.payment2_method_menu.pack(side="left", padx=(0,5))
 
-        self.payment2_date_selector = DateSelector(payment2_frame, dropdown_style=self.dropdown_style)
+        self.payment2_date_selector = DateSelector(payment2_frame, dropdown_style=self.dropdown_style, allow_empty=True)
         self.payment2_date_selector.pack(side="left")
 
         self._add_form_row(frame, "2. มัดจำ/ชำระเต็ม:", payment2_frame, 2)
@@ -3249,6 +3265,8 @@ class CommissionApp(CTkFrame):
             row=4, column=0, columnspan=2, sticky="w", padx=(15, 10), pady=(0, 2))
         self.so_vs_payment_result_entry = CTkEntry(frame, textvariable=self.so_vs_payment_result_var, state="readonly", fg_color="gray85"); self._add_form_row(frame, "ตรวจสอบยอด SO VS ชำระ:", self.so_vs_payment_result_entry, 5, columnspan=1)
         self.difference_amount_entry = CTkEntry(frame, textvariable=self.difference_amount_var, state="readonly", fg_color="gray85"); self._add_form_row(frame, "ผลต่าง:", self.difference_amount_entry, 6, columnspan=1)
+        CTkLabel(frame, textvariable=self.diff_after_brokerage_var, font=CTkFont(size=12), text_color="#B45309").grid(
+            row=8, column=0, columnspan=3, padx=15, pady=(0, 4), sticky="w")
 
         self.balance_due_entry = CTkEntry(frame, textvariable=self.balance_due_var, state="readonly", fg_color="gray85", font=CTkFont(weight="bold"))
         self._add_form_row(frame, "ค้างชำระ:", self.balance_due_entry, 7, columnspan=1)
@@ -3351,6 +3369,12 @@ class CommissionApp(CTkFrame):
         # เป็น Lot สุดท้ายตามแผนเท่านั้น) — ดู _compute_lot_deposit_deduction
         lot_deposit_deduction = self._compute_lot_deposit_deduction(final_amount_due)
         amount_due_after_deposit = max(0.0, final_amount_due - lot_deposit_deduction)
+        # ค่านายหน้าที่ลูกค้าโอนมาด้วย ต้องอยู่ในยอดที่ต้องชำระ: VAT = บวก 7% ในยอดโอน, CASH = บวกในยอดเงินสด
+        brokerage = utils.convert_to_float(self.brokerage_fee_entry.get())
+        is_cash_brokerage = self.brokerage_vat_option_var.get() == "CASH"
+        self._brokerage_in_total = 0.0 if is_cash_brokerage else round(brokerage * 1.07, 2)
+        self._brokerage_in_cash = brokerage if is_cash_brokerage else 0.0
+        amount_due_after_deposit += self._brokerage_in_total
         self.so_grand_total_var.set(f"{amount_due_after_deposit:,.2f}")
         if hasattr(self, 'so_grand_total_deposit_note_label'):
             if lot_deposit_deduction > 0:
@@ -3371,6 +3395,11 @@ class CommissionApp(CTkFrame):
         # - ถ้าเป็นลบ (-) แปลว่า "โอนขาด"
         difference = total_payment - amount_due_after_deposit
         self.difference_amount_var.set(f"{difference:,.2f}")
+
+        self.diff_after_brokerage_var.set(
+            "" if not brokerage else
+            f"ยอดเงินสดรวมค่านายหน้า {brokerage:,.2f} แล้ว" if is_cash_brokerage else
+            f"ยอดที่ต้องชำระรวมค่านายหน้า (รวม VAT) {self._brokerage_in_total:,.2f} แล้ว")
         
         # ยอดค้างชำระ (Balance Due) จะเป็นค่าบวกเสมอ
         self.balance_due_var.set(f"{abs(difference):,.2f}")
@@ -3398,7 +3427,7 @@ class CommissionApp(CTkFrame):
 
         # --- 4. คำนวณส่วนของเงินสด (Cash) ---
         cash_product_val = utils.convert_to_float(self.cash_product_input_entry.get())
-        cash_required_total = cash_product_val + total_cashable_services_and_fees
+        cash_required_total = cash_product_val + total_cashable_services_and_fees + self._brokerage_in_cash
         self.cash_required_total_var.set(f"{cash_required_total:,.2f}")
 
         actual_cash_payment = utils.convert_to_float(self.cash_actual_payment_entry.get())
@@ -3409,7 +3438,7 @@ class CommissionApp(CTkFrame):
                          minus_text="เงินสดขาด")
 
         cash_product_val = utils.convert_to_float(self.cash_product_input_entry.get())
-        cash_required_total = cash_product_val + total_cashable_services_and_fees
+        cash_required_total = cash_product_val + total_cashable_services_and_fees + self._brokerage_in_cash
         self.cash_required_total_var.set(f"{cash_required_total:,.2f}")
         actual_cash_payment = utils.convert_to_float(self.cash_actual_payment_entry.get())
         cash_diff = cash_required_total - actual_cash_payment
@@ -3451,6 +3480,7 @@ class CommissionApp(CTkFrame):
             "transfer_fee": utils.convert_to_float(self.transfer_fee_entry.get()),
             "wht_3_percent": utils.convert_to_float(self.wht_fee_entry.get()),
             "brokerage_fee": utils.convert_to_float(self.brokerage_fee_entry.get()),
+            "brokerage_vat_option": self.brokerage_vat_option_var.get(),
             "coupons": utils.convert_to_float(self.coupon_value_entry.get()),
             "giveaway_vat": self.giveaway_vat_entry.get().strip(),
             "giveaway_no_vat": self.giveaway_no_vat_entry.get().strip(),
@@ -3471,9 +3501,10 @@ class CommissionApp(CTkFrame):
             "payment2_method": self.payment2_method_var.get(),
             "cash_product_input": utils.convert_to_float(self.cash_product_input_var.get()),
             "cash_service_total": utils.convert_to_float(self.cash_service_total_var.get()),
-            "cash_required_total": utils.convert_to_float(self.cash_required_total_var.get()),
+            # เก็บใน DB แบบเดิม (ไม่รวมค่านายหน้า) สูตรค่าคอมหักค่านายหน้าจากกำไรเอง ไม่งั้นหักซ้ำ
+            "cash_required_total": round(utils.convert_to_float(self.cash_required_total_var.get()) - self._brokerage_in_cash, 2),
             "cash_actual_payment": utils.convert_to_float(self.cash_actual_payment_var.get()),
-            "difference_amount": utils.convert_to_float(self.difference_amount_var.get()),
+            "difference_amount": round(utils.convert_to_float(self.difference_amount_var.get()) + self._brokerage_in_total, 2),
             "sale_key": self.sale_key,
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "is_active": 1,
@@ -3511,8 +3542,21 @@ class CommissionApp(CTkFrame):
             return False, (f"วันที่จัดส่งเกินวันตัดรอบ ({cutoff})\n"
                            f"กรุณาเปลี่ยนรอบคอมมิชชั่นเป็น '{next_month}' ก่อนบันทึก")
 
+        for label, selector in (("วันที่จัดส่ง", self.delivery_date_selector),
+                                ("วันที่ย้ายเข้าคลัง", self.date_to_wh_selector),
+                                ("วันที่จัดส่งลูกค้า", self.date_to_customer_selector),
+                                ("วันที่ชำระงวด 1", self.payment1_date_selector),
+                                ("วันที่ชำระงวด 2", self.payment2_date_selector)):
+            if selector.is_partial():
+                return False, f"'{label}' เลือกไม่ครบ กรุณาเลือกวัน เดือน ปี ให้ครบ (หรือเลือก '-' ถ้ายังไม่ทราบ)"
+        if not data.get("delivery_date"):
+            return False, "กรุณาเลือก 'วันที่จัดส่ง' (ในส่วนค่าจัดส่ง) ก่อนทำการบันทึก"
+        for number in (1, 2):
+            if (data.get(f"payment{number}_amount") or 0) > 0 and not data.get(f"payment{number}_date"):
+                return False, f"มียอดโอนชำระงวด {number} แต่ยังไม่ได้เลือกวันที่ชำระ"
+
         if not data.get("order_pur"):
-            return False, "กรุณากรอกข้อมูลในช่อง 'Order Pur' (ในส่วนรายละเอียดการขาย) ก่อนทำการบันทึก"
+            return False,"กรุณากรอกข้อมูลในช่อง 'Order Pur' (ในส่วนรายละเอียดการขาย) ก่อนทำการบันทึก"
 
         if self.is_project_lot_var.get():
             lot_product_type = self.lot_product_type_var.get().strip()
@@ -3727,11 +3771,10 @@ class CommissionApp(CTkFrame):
                     else:
                         widget.delete(0, tk.END)
 
-        today = datetime.now()
-        for selector in [self.bill_date_selector, self.delivery_date_selector, 
-                         self.payment1_date_selector, self.payment2_date_selector,
+        self.bill_date_selector.set_date(datetime.now())
+        for selector in [self.delivery_date_selector, self.payment1_date_selector, self.payment2_date_selector,
                          self.date_to_wh_selector, self.date_to_customer_selector]:
-            selector.set_date(today)
+            selector.clear()
 
         self.so_number_var.set("SO")
         self.customer_type_var.set("ลูกค้าเก่า")
@@ -3763,6 +3806,7 @@ class CommissionApp(CTkFrame):
         self._current_project_next_lot = None
         self._current_project_other_lots_sum = 0.0
 
+        today = datetime.now()
         self.commission_month_var.set(self.thai_months[today.month - 1])
         self.commission_year_var.set(str(today.year + 543))
         self.payment1_percent_var.set("ระบุยอดเอง")
@@ -3774,6 +3818,8 @@ class CommissionApp(CTkFrame):
         self.shipping_vat_option_var.set("VAT")
         self.credit_card_fee_vat_option_var.set("VAT")
         self.relocation_vat_option_var.set("VAT")
+        self.brokerage_vat_option_var.set("VAT")
+        self.diff_after_brokerage_var.set("")
 
         self.payment1_method_var.set("ไม่เลือก")
         self.payment2_method_var.set("ไม่เลือก")

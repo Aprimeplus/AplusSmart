@@ -2277,7 +2277,7 @@ class HRScreen(CTkFrame):
             tags = ()
             if "สรุป" in desc or "รวม" in desc or "ขั้นต้น" in desc:
                 tags = ('summary_row',)
-            if "หลังหัก" in desc:
+            if "ยอดสรุปคอมหลังหัก" in desc or "ยอดโอนสุทธิ" in desc or "ยอดโอนรวม" in desc:
                 tags = ('final_row',)
             
             tree.insert("", "end", values=tuple(values_tuple), tags=tags)
@@ -5467,8 +5467,18 @@ class HRScreen(CTkFrame):
             params = (sale_key, year_ad, year_ad, month_num)
             
             self.current_comm_df = pd.read_sql_query(query_comm, self.pg_engine, params=params)
+            # ค่าขนส่งในรายการ PO ที่นับเป็นค่ารถในรอบนี้ (0 สำหรับรอบก่อน พ.ย. 2569) — ใช้ร่วมกับหน้าต่างรายละเอียด SO
+            self.current_comm_df['transport_item_as_shipping'] = (
+                pd.to_numeric(self.current_comm_df['po_transport_item_cost'], errors='coerce').fillna(0)
+                if business_logic.excess_deducts_from_sales((year_ad, month_num)) else 0.0)
 
-            # ใช้ live_cogs แทน final_cost_amount (เพื่อรวม EXP-0006 ที่อาจ approve หลัง HR verify)
+            # ค่านายหน้าที่ใช้เทียบกับยอดโอนเกิน: ตั้งแต่รอบ พ.ย. 2569 ใช้ยอดรวม VAT (ลูกค้าโอนมารวม VAT) ; รอบก่อนยอดก่อน VAT
+            self.current_comm_df['brokerage_for_deduction'] = (
+                business_logic.brokerage_cost(self.current_comm_df)
+                if business_logic.brokerage_deducts_from_profit((year_ad, month_num))
+                else pd.to_numeric(self.current_comm_df['brokerage_fee'], errors='coerce').fillna(0))
+
+            # ใช้ live_cogs แทน final_cost_amount(เพื่อรวม EXP-0006 ที่อาจ approve หลัง HR verify)
             if 'live_cogs' in self.current_comm_df.columns:
                 self.current_comm_df['final_cost_amount'] = self.current_comm_df['live_cogs'].fillna(
                     self.current_comm_df['final_cost_amount'])
@@ -5590,16 +5600,15 @@ class HRScreen(CTkFrame):
                         + pd.to_numeric(self.current_comm_df['relocation_cost'], errors='coerce').fillna(0))
             _po_ship = (pd.to_numeric(self.current_comm_df['shipping_to_stock_cost'], errors='coerce').fillna(0)
                         + pd.to_numeric(self.current_comm_df['shipping_to_site_cost'], errors='coerce').fillna(0))
-            if business_logic.excess_deducts_from_sales((year_ad, month_num)):    # EXP-0006/0174 เป็นค่ารถตั้งแต่รอบ พ.ย. 2569
-                _po_ship = _po_ship + pd.to_numeric(self.current_comm_df['po_transport_item_cost'], errors='coerce').fillna(0)
+            _po_ship = _po_ship + self.current_comm_df['transport_item_as_shipping']    # EXP-0006/0174
             shipping_diff = (_po_ship - _so_ship).clip(lower=0).sum()  # เอาเฉพาะ row ที่ PO > SO
             shipping_deduction = (shipping_diff / 0.2) * 0.0175 if shipping_diff > 0 else 0.0
             total_so_shipping = _so_ship.sum()
             total_po_shipping = _po_ship.sum()
             
             # Brokerage / Marketing Deduction (คงเดิม)
-            total_brokerage = self.current_comm_df['brokerage_fee'].sum()
-            total_difference = self.current_comm_df['difference_amount'].sum()
+            total_brokerage = self.current_comm_df['brokerage_for_deduction'].sum()
+            total_difference= self.current_comm_df['difference_amount'].sum()
             difference_deduction = 0.0
             diff_base = total_brokerage - total_difference
             if diff_base < 0:
@@ -5627,6 +5636,7 @@ class HRScreen(CTkFrame):
                 _ship_df[col] = pd.to_numeric(_ship_df[col], errors='coerce').fillna(0)
             _ship_df['so_ship'] = _ship_df.get('shipping_cost', 0) + _ship_df.get('relocation_cost', 0)
             _ship_df['po_ship'] = _ship_df.get('shipping_to_stock_cost', 0) + _ship_df.get('shipping_to_site_cost', 0)
+            _ship_df['po_ship'] += self.current_comm_df['transport_item_as_shipping']   # ให้รายใบตรงกับยอดรวม
             _ship_nonzero = _ship_df[(_ship_df['so_ship'] != 0) | (_ship_df['po_ship'] != 0)]
             if not _ship_nonzero.empty:
                 print(f"    {'SO':<20} {'SO ship':>12} {'PO ship':>12}")
@@ -6302,6 +6312,10 @@ class HRScreen(CTkFrame):
 
             # [สำคัญ] บันทึกผลลัพธ์เก็บไว้ให้ปุ่ม Detail เรียกใช้
             self.latest_commission_result = final_result
+            # ช่อง "ยอดคอมมิชชั่นที่คำนวณได้" ด้านบนต้องตามค่าดำเนินการ/ยอดขั้นต่ำที่กรอก
+            # (เดิมค้างเป็นยอดที่คิดด้วยค่าดำเนินการ default ของแผน ไม่ตรงกับตารางสรุป)
+            self.calculated_commission_label.configure(
+                text=f"{final_result.get('final_commission', 0.0):,.2f} บาท")
 
             # --- 5. แสดงผลลัพธ์บนหน้าจอ ---
             self.final_summary_data = None 

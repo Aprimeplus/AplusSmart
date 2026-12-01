@@ -43,3 +43,13 @@ def test_company_jobs_do_not_block_a_paid_round():
     assert st == {"final": True, "checked": 100.0, "pending": 0.0, "company": 40.0}
     assert "งานบริษัท" in rf.status_text(st)
 
+
+def test_dominant_cycle_of_a_range():
+    key = lambda a, b: cc.dominant_cycle(CYCLES, a, b)["cycle_key"]
+    assert key(date(2026, 10, 25), date(2026, 11, 26)) == "2569-11"      # คร่อม 3 รอบ ส่วนใหญ่คือ พ.ย.
+    assert key(date(2026, 11, 28), date(2026, 11, 28)) == "2569-12"      # วันเดียว = รอบของวันนั้น
+    assert key(date(2026, 11, 25), date(2026, 11, 26)) == "2569-12"      # เท่ากัน เอารอบหลัง
+    assert [(c["cycle_key"], n) for c, n in cc.spanned(CYCLES, date(2026, 10, 25), date(2026, 11, 26))] == [
+        ("2569-10", 1), ("2569-11", 31), ("2569-12", 1)]
+    assert cc.dominant_cycle(CYCLES, date(2030, 1, 1), date(2030, 1, 2)) is None
+

@@ -1516,6 +1516,25 @@ class PayoutDetailWindow(CTkToplevel):
     """
     หน้าต่างแสดงรายละเอียด Payout (มี Navigation เลื่อนเดือนได้)
     """
+    @staticmethod
+    def _payout_net(log):
+        """ใช้คอลัมน์ net_commission ; รอบเก่าที่คอลัมน์ว่างค่อยหาจากตารางสรุป โดยเอาเฉพาะบรรทัดยอดโอนสุทธิ
+        (เดิมจับคำว่า "หลังหัก" จึงหยิบบรรทัด "ค่าคอมงานปกติ (…หลังหักค่าดำเนินการ)" ของรอบที่มี SO Lot มาแสดงผิด)"""
+        net = float(log.get('net_commission') or 0.0)
+        if net:
+            return net
+        try:
+            summary = log.get('summary_data_json')
+            if isinstance(summary, str):
+                summary = json.loads(summary)
+            for item in summary or []:
+                desc = item.get('description', '')
+                if any(key in desc for key in ('ยอดสรุปคอมหลังหัก', 'ยอดโอนสุทธิ', 'Net')):
+                    return float(item.get('value') or 0.0)
+        except (ValueError, TypeError, AttributeError):
+            pass
+        return 0.0
+
     def __init__(self, master, app_container, payout_id):
         super().__init__(master)
         self.app_container = app_container
@@ -1680,27 +1699,8 @@ class PayoutDetailWindow(CTkToplevel):
 
         conn = None
         try:
-            # 1. หาค่า Net Commission (ยอดโอนสุทธิ)
-            net_commission = 0.0
-            try:
-                # พยายามดึงจาก JSON Summary ก่อน (เผื่อมีการปรับปรุงตัวเลข)
-                summary_data = self.payout_log_data.get('summary_data_json')
-                if isinstance(summary_data, str): summary_data = json.loads(summary_data)
-                
-                found_in_json = False
-                if isinstance(summary_data, list):
-                    for item in summary_data:
-                        desc = item.get('description', '')
-                        if 'Net' in desc or 'สุทธิ' in desc or 'หลังหัก' in desc:
-                            net_commission = float(item.get('value') or 0.0)
-                            found_in_json = True
-                            break
-                
-                # ถ้าไม่เจอใน JSON ให้ใช้ค่าจาก Column โดยตรง
-                if not found_in_json:
-                    net_commission = float(self.payout_log_data.get('net_commission') or 0.0)
-            except:
-                net_commission = float(self.payout_log_data.get('net_commission') or 0.0)
+            # 1. ยอดโอนสุทธิ = ยอดที่บันทึกตอนยืนยันจ่าย (รวมยอดคืน Reserve แล้ว)
+            net_commission = self._payout_net(self.payout_log_data)
 
             # 2. ดึงข้อมูลยอดขายรวมจาก Database
             if not self.payout_log_data or not self.payout_log_data.get('so_ids_json'): return
@@ -2780,6 +2780,50 @@ class PayoutCalculationViewer(CTkToplevel):
             widget.destroy()
 
 
+def breakdown_value(text):
+    """ข้อความในเซลล์ตาราง → (ค่าสำหรับ Excel, รูปแบบตัวเลข) ; ข้อความอื่นคงเดิม"""
+    t = str(text).replace("🖊", "").strip()
+    percent = t.endswith("%")
+    number = t[:-1] if percent else t.lstrip("×")
+    try:
+        value = float(number.replace(",", ""))
+    except ValueError:
+        return (t or None), None
+    if percent:
+        return value / 100, "0.00%"
+    return value, ("0.00" if t.startswith("×") else "#,##0.00")
+
+
+def save_breakdown_excel(path, headers, rows):
+    """บันทึกตาราง "รายละเอียดตาม SO" ตามที่เห็นบนจอ โดยตัวเลขเป็นตัวเลขจริง (รวมคำนวณต่อใน Excel ได้)"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "รายละเอียดตาม SO"
+    ws.append(list(headers))
+    for row in rows:
+        ws.append([None] * len(headers))
+        line = ws.max_row
+        for col, (header, text) in enumerate(zip(headers, row), start=1):
+            if header in ("ลำดับ", "เลขที่ SO", "สถานะ"):
+                value, fmt = (int(text) if header == "ลำดับ" and str(text).isdigit() else (str(text) or None)), None
+            else:
+                value, fmt = breakdown_value(text)
+            cell = ws.cell(line, col, value)
+            if fmt:
+                cell.number_format = fmt
+            if str(row[1]).startswith("รวมทั้งหมด"):
+                cell.font = Font(bold=True)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for column in ws.columns:
+        ws.column_dimensions[column[0].column_letter].width = max(
+            10, min(34, max(len(str(c.value)) for c in column if c.value is not None) + 4))
+    ws.freeze_panes = "A2"
+    wb.save(path)
+
+
 class CalculationDetailViewer(CTkToplevel):
     def __init__(self, master, debug_df, so_breakdown_df, plan_name, comm_df=None,
                  user_role=None, recalculate_callback=None):
@@ -2818,54 +2862,47 @@ class CalculationDetailViewer(CTkToplevel):
         self.transient(master)
         self.grab_set()
 
+    def _so_trees(self):
+        """ตารางในแท็บ รายละเอียดตาม SO"""
+        found, queue = [], [self.tab_so]
+        while queue:
+            widget = queue.pop(0)
+            queue.extend(widget.winfo_children())
+            if isinstance(widget, ttk.Treeview):
+                found.append(widget)
+        return found
+
     def refresh_so_tab(self):
-        """Re-query commissions + purchase_orders from DB and repopulate all tabs."""
-        if self.comm_df is None or self.comm_df.empty:
+        """คำนวณใหม่ด้วยสูตรคิดค่าคอมชุดเดียวกับหน้า "คำนวณ & จ่าย" แล้วเติมทุกแท็บจากผลนั้น
+        ห้ามคิดกำไร/สถานะเองในหน้าต่างนี้ (เดิมคิดอีกสูตร ตัวเลขหลังแก้ SO/PO จึงเพี้ยน)"""
+        if self.recalculate_callback is None:
             return
         try:
-            import pandas as pd
-            so_numbers = self.comm_df['so_number'].dropna().tolist()
-            if not so_numbers:
-                return
-            placeholders = ','.join(['%s'] * len(so_numbers))
+            host = self.master
+            scrolled = [t.yview()[0] for t in self._so_trees()]
+            host.latest_commission_result = None   # กันใช้ผลเก่า ถ้าคำนวณใหม่แล้วไม่เหลือ SO ในงวด
+            self.recalculate_callback()
+            result = host.latest_commission_result or {}
+            comm_df = getattr(host, 'current_comm_df', None)
+            self.comm_df = comm_df
 
-            self.comm_df = pd.read_sql_query(
-                f"SELECT * FROM commissions WHERE so_number IN ({placeholders}) AND is_active = 1",
-                self.app_container.pg_engine, params=tuple(so_numbers))
+            debug_df = pd.DataFrame(result.get('debug_df'))
+            breakdown_df = pd.DataFrame(result.get('so_breakdown_df'))
+            if breakdown_df.empty and comm_df is not None:   # เหมือนตอนเปิดหน้าต่างครั้งแรก
+                breakdown_df = comm_df.copy()
 
-            po_cost = pd.read_sql_query(
-                f"""SELECT so_number, COALESCE(SUM(grand_total), 0) AS live_cost
-                    FROM purchase_orders
-                    WHERE so_number IN ({placeholders})
-                      AND status NOT IN ('Cancelled', 'Cancelled by PU', 'Rejected', 'Rejected by SM')
-                    GROUP BY so_number""",
-                self.app_container.pg_engine, params=tuple(so_numbers))
-
-            breakdown_df = self.comm_df.merge(po_cost, on='so_number', how='left')
-            multiplier = pd.to_numeric(breakdown_df.get('cost_multiplier', 1.03), errors='coerce').fillna(1.03)
-            breakdown_df['final_cost_amount'] = pd.to_numeric(
-                breakdown_df['live_cost'], errors='coerce').fillna(0)
-            breakdown_df['sales_service_amount'] = pd.to_numeric(
-                breakdown_df['sales_service_amount'], errors='coerce').fillna(0)
-            breakdown_df['profit'] = breakdown_df['sales_service_amount'] - (breakdown_df['final_cost_amount'] * multiplier)
-
-            # คำนวณ display status จาก margin เพื่อให้สีถูกต้อง
-            def _margin_status(row):
-                sales = row['sales_service_amount']
-                cost  = row['final_cost_amount'] * (row.get('cost_multiplier', 1.03) or 1.03)
-                margin = (row['profit'] / sales * 100) if sales > 0 else 0
-                if margin >= 10:
-                    return f"Normal (>={margin:.2f}%)"
-                else:
-                    return f"Below Tier (<{margin:.2f}%)"
-            breakdown_df['status'] = breakdown_df.apply(_margin_status, axis=1)
-
+            self._populate_calc_steps_tab(self.tab_steps, debug_df)
             self._populate_so_breakdown_tab(self.tab_so, breakdown_df)
-            self._populate_deduction_tab(self.tab_deduct, self.comm_df)
+            self._populate_deduction_tab(self.tab_deduct, comm_df)
+            for tree, top in zip(self._so_trees(), scrolled):   # กลับไปตำแหน่งแถวเดิมที่ดูอยู่
+                # ต้องรอให้ตารางใหม่จัดขนาดเสร็จก่อน ไม่งั้นเลื่อนไปผิดตำแหน่ง
+                self.after(200, lambda t=tree, y=top: t.winfo_exists() and t.yview_moveto(y))
         except Exception as e:
             print(f"[refresh_so_tab] error: {e}")
             import traceback; traceback.print_exc()
-    
+            messagebox.showerror("Error", f"บันทึกแล้ว แต่รีเฟรชตารางไม่สำเร็จ: {e} (ปิดหน้าต่างนี้แล้วเปิดใหม่)",
+                                 parent=self)
+
     def _populate_calc_steps_tab(self, tab, df):
         """แสดงข้อมูลขั้นตอนการคำนวณ"""
         self._clear_frame(tab)
@@ -3041,12 +3078,13 @@ class CalculationDetailViewer(CTkToplevel):
 
         # เฉพาะ Director เท่านั้นที่เห็น column "ตัวคูณ"
         _is_director = getattr(self, 'user_role', None) == 'Director'
-        final_columns = ['so_number'] + (['sales_before', 'excess'] if _show_excess else []) + ['sales', 'cost']
+        final_columns = ['seq', 'so_number'] + (['sales_before', 'excess'] if _show_excess else []) + ['sales', 'cost']
         if _is_director:
             final_columns.append('multiplier_display')
         final_columns += ['profit'] + (['commission'] if _show_comm else []) + ['margin', 'markup', 'status']
 
         header_labels = {
+            'seq':                'ลำดับ',
             'so_number':          'เลขที่ SO',
             'sales_before':       'ขายก่อนหัก',
             'excess':             'ส่วนเกินที่หัก',
@@ -3077,7 +3115,7 @@ class CalculationDetailViewer(CTkToplevel):
         tree.tag_configure('Default', background='white')
 
         col_widths = {
-            'so_number': 150, 'sales_before': 135, 'excess': 165, 'sales': 135, 'cost': 150,
+            'seq': 60, 'so_number': 150, 'sales_before': 135, 'excess': 165, 'sales': 135, 'cost': 150,
             'multiplier_display': 85, 'profit': 115, 'margin': 135, 'markup': 110, 'status': 170,
         }
         # ความกว้างคอลัมน์คำนวณจากข้อความจริง (ไทยกว้างกว่าที่เดา) — ถ้ารวมแล้วเกินความกว้าง popup ลดฟอนต์หัวตาราง
@@ -3093,6 +3131,7 @@ class CalculationDetailViewer(CTkToplevel):
             if c in _samples:
                 _col_vals = list(df_display[c]) + [df_display[c].sum()]
                 _samples[c] = [f.format(abs(v) if c == 'excess' else v) for v in _col_vals]
+        _samples['seq'] = [str(len(df_display))]
         _samples['so_number'] = [str(v) for v in df_display['so_number']] + [f"รวมทั้งหมด ({len(df_display)} รายการ)"]
         _samples['status'] = [str(v) for v in df_display['status']]
         _samples['multiplier_display'] = ['×1.03 🖊']
@@ -3106,12 +3145,12 @@ class CalculationDetailViewer(CTkToplevel):
         style.configure("Breakdown.Treeview.Heading", font=("Tahoma", _hs, "bold"),
                         background="#3B82F6", foreground="white", relief="flat")
         for col in final_columns:
-            anchor = 'center' if col in ['so_number', 'status', 'multiplier_display'] else 'e'
+            anchor = 'center' if col in ['seq', 'so_number', 'status', 'multiplier_display'] else 'e'
             tree.heading(col, text=header_labels.get(col, col))
             tree.column(col, width=_widths[col], minwidth=_widths[col] - 10, anchor=anchor,
                         stretch=(col == 'status'))
 
-        for _, row in df_display.iterrows():
+        for seq, (_, row) in enumerate(df_display.iterrows(), start=1):
             mult_val = float(row.get('multiplier', 1.03))
             mult_str = f"×{mult_val:.2f}" + (" 🖊" if _is_director else "")
 
@@ -3121,7 +3160,7 @@ class CalculationDetailViewer(CTkToplevel):
             elif any(x in status_val for x in ['Below', 'ต่ำกว่า', '<']): tag = 'Below Tier'
             elif 'Paid' in status_val: tag = 'Paid'
 
-            values = [row['so_number']]
+            values = [seq, row['so_number']]
             if _show_excess:
                 values += [f"{row['sales_before']:,.2f}", f"-{row['excess']:,.2f}" if row['excess'] else "0.00"]
             values += [
@@ -3150,7 +3189,7 @@ class CalculationDetailViewer(CTkToplevel):
 
         tree.tag_configure('Total_Row', background='#CBD5E1', font=("Tahoma", 11, "bold"))
         # แถว Total — จำนวน columns ต้องตรงกับ final_columns
-        total_vals = [f"รวมทั้งหมด ({total_so_count} รายการ)"]
+        total_vals = ["", f"รวมทั้งหมด ({total_so_count} รายการ)"]
         if _show_excess:
             _sum_excess = df_display['excess'].sum()
             total_vals += [f"{df_display['sales_before'].sum():,.2f}", f"-{_sum_excess:,.2f}" if _sum_excess else "0.00"]
@@ -3233,43 +3272,9 @@ class CalculationDetailViewer(CTkToplevel):
                         messagebox.showerror("Error", str(e), parent=pop)
                         return
 
-                    # คำนวณ cost/กำไร/Margin ใหม่
-                    # ใช้ delta approach เพื่อไม่ทิ้ง difference_amount และ components อื่นๆ
-                    # new_profit = old_profit + (old_cost - new_cost)
-                    so_mask   = df_display['so_number'] == so_num
-                    cost_raw  = float(df_display.loc[so_mask, 'cost_raw'].iloc[0])
-                    old_cost  = float(df_display.loc[so_mask, 'cost'].iloc[0])   # cost หลังคูณ (ก่อนเปลี่ยน)
-                    old_profit= float(df_display.loc[so_mask, 'profit'].iloc[0]) # profit รวม diff_amount ฯลฯ
-                    sales_val = float(df_display.loc[so_mask, 'sales'].iloc[0])
-
-                    new_cost   = cost_raw * new_mult
-                    new_profit = old_profit + (old_cost - new_cost)   # ปรับตาม cost ที่เปลี่ยน เท่านั้น
-                    new_margin = (new_profit / sales_val * 100) if sales_val != 0 else 0.0
-
-                    # อัปเดต df_display ใน memory
-                    df_display.loc[so_mask, 'multiplier'] = new_mult
-                    df_display.loc[so_mask, 'cost']       = new_cost
-                    df_display.loc[so_mask, 'profit']     = new_profit
-                    df_display.loc[so_mask, 'margin']     = new_margin
-
-                    # หา index ของแต่ละ column ใน final_columns
-                    _cost_idx   = final_columns.index('cost')
-                    _profit_idx = final_columns.index('profit')
-                    _margin_idx = final_columns.index('margin')
-
-                    # อัปเดต cells ในตาราง
-                    cur_vals = list(tree.item(so_num, 'values'))
-                    cur_vals[_mult_col_idx] = f"×{new_mult:.2f} 🖊"
-                    cur_vals[_cost_idx]     = f"{new_cost:,.2f}"
-                    cur_vals[_profit_idx]   = f"{new_profit:,.2f}"
-                    cur_vals[_margin_idx]   = f"{new_margin:,.2f}%"
-                    tree.item(so_num, values=cur_vals)
-
                     pop.destroy()
-
-                    # Trigger recalculation ใน Tab 2 อัตโนมัติ (real-time)
-                    if self.recalculate_callback:
-                        self.after(200, self.recalculate_callback)
+                    # คำนวณใหม่ด้วยสูตรคิดค่าคอมจริง (กำไร/Margin/สถานะ/สีแถว ตรงกันทุกช่อง)
+                    self.after(100, self.refresh_so_tab)
 
                 btn_frame = ctk.CTkFrame(pop, fg_color="transparent")
                 btn_frame.pack(pady=4)
@@ -3344,15 +3349,31 @@ class CalculationDetailViewer(CTkToplevel):
                 font=CF2(size=12), fg_color="#7C3AED", hover_color="#6D28D9",
                 command=_show_multiplier_log).grid(row=1, column=0, sticky="w", padx=8, pady=6)
 
+        def _export():
+            headers = [header_labels.get(c, c) for c in final_columns]
+            rows = [tree.item(item, 'values') for item in tree.get_children()]
+            path = filedialog.asksaveasfilename(
+                parent=self, defaultextension=".xlsx", filetypes=[("Excel files", "*.xlsx")],
+                title="บันทึกรายละเอียดตาม SO", initialfile=f"รายละเอียดตามSO_{datetime.now():%Y%m%d_%H%M}.xlsx")
+            if not path:
+                return
+            try:
+                save_breakdown_excel(path, headers, rows)
+                messagebox.showinfo("สำเร็จ", f"บันทึกไฟล์แล้ว:\n{path}", parent=self)
+            except Exception as ex:
+                messagebox.showerror("Error", f"บันทึกไฟล์ไม่สำเร็จ: {ex}", parent=self)
+
+        CTkButton(tab, text="📥 Export Excel", width=130, height=28, fg_color="#16A34A", hover_color="#15803D",
+                  command=_export).grid(row=1, column=0, sticky="e", padx=8, pady=6)
+
         if hasattr(self, '_on_so_row_double_click'):
             tree.bind("<Double-1>", lambda e: self._on_so_row_double_click(e), add="+")
 
     def _on_so_row_double_click(self, event):
         tree = event.widget
         selected = tree.focus()
-        if not selected: return
-        vals = tree.item(selected, "values")
-        so_num = vals[0]
+        if not selected or "Total_Row" in tree.item(selected, "tags"): return
+        so_num = selected                                  # iid ของแถว = เลขที่ SO
         
         try:
             # [🔥 แก้ไข] ลบบรรทัด import ออก แล้วเรียกใช้ Class ได้เลย
@@ -3396,11 +3417,14 @@ class CalculationDetailViewer(CTkToplevel):
         # --- คำนวณ ---
         so_ship = _num('shipping_cost') + _num('relocation_cost')
         po_ship = _num('shipping_to_stock_cost') + _num('shipping_to_site_cost')
+        po_ship = po_ship + _num('transport_item_as_shipping')   # EXP-0006/0174 (hr_screen ใส่ให้ตามรอบ)
         # คิดเฉพาะ SO ที่ PO > SO ไม่ให้ SO ที่ดีช่วย offset SO ที่แย่
         ship_diff = (po_ship - so_ship).clip(lower=0).sum()
         shipping_deduction = (ship_diff / 0.2) * 0.0175 if ship_diff > 0 else 0.0
 
-        total_brokerage = _num('brokerage_fee').sum()
+        # hr_screen ใส่คอลัมน์ brokerage_for_deduction ตามรอบ (รอบใหม่ = รวม VAT) ; หน้าประวัติเก่าไม่มี ใช้ยอดเดิม
+        brok_col = 'brokerage_for_deduction' if 'brokerage_for_deduction' in df.columns else 'brokerage_fee'
+        total_brokerage = _num(brok_col).sum()
         total_difference = _num('difference_amount').sum()
         diff_base = total_brokerage - total_difference
         difference_deduction = (abs(diff_base) / 0.2) * 0.0175 if diff_base < 0 else 0.0
@@ -3473,7 +3497,7 @@ class CalculationDetailViewer(CTkToplevel):
         sec2 = _section("[2] ค่านายหน้า — ยอดส่วนต่างสูงกว่าค่านายหน้า", difference_deduction, "#EDE9FE")
         ctk.CTkLabel(sec2, text=f"ค่านายหน้ารวม: {total_brokerage:,.2f}  |  ยอดส่วนต่างรวม: {total_difference:,.2f}  |  ผลต่าง: {diff_base:,.2f}  →  ({abs(diff_base):,.2f} / 0.20) × 1.75%",
                      font=normal_font, text_color="#3B0764").grid(row=1, column=0, sticky="w", padx=12, pady=(0, 4))
-        df['_brok'] = pd.to_numeric(df.get('brokerage_fee', 0), errors='coerce').fillna(0)
+        df['_brok'] = pd.to_numeric(df.get(brok_col, 0), errors='coerce').fillna(0)
         df['_diff_amt'] = pd.to_numeric(df.get('difference_amount', 0), errors='coerce').fillna(0)
         brok_rows = df[(df['_brok'] != 0) | (df['_diff_amt'] != 0)]
         if not brok_rows.empty:
@@ -3514,19 +3538,15 @@ class CalculationDetailViewer(CTkToplevel):
         sel = tree.selection()
         if not sel:
             return
-        so_number = str(tree.item(sel[0])['values'][0])
-        if not so_number or so_number.startswith('รวม'):
+        if 'Total_Row' in tree.item(sel[0], 'tags'):
             return
-        self._open_so_editor(so_number)
+        self._open_so_editor(str(sel[0]))          # iid ของแถว = เลขที่ SO (คอลัมน์แรกเป็นลำดับ)
 
     def _open_so_editor(self, so_number):
         """เปิด SOPOSelectorDialog สำหรับ Director เลือกแก้ไข SO หรือ PO"""
         try:
             def _on_save():
-                self.refresh_so_tab()
-                # Trigger recalculation ใน Tab 2 แบบ real-time
-                if self.recalculate_callback:
-                    self.after(300, self.recalculate_callback)
+                self.refresh_so_tab()          # คำนวณหน้าหลักใหม่ด้วยในตัว
 
             SOPOSelectorDialog(
                 master=self,

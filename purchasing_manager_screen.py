@@ -30,6 +30,7 @@ from super_supplier_list import SuperSupplierTab   # <-- Demo Tab
 from markup_guide_screen import MarkupGuideTab     # <-- Markup Guide (T1-T5 ต่อ SKU)
 
 
+from post_verify_alerts import SALES_SIDE_STATUSES
 class RejectionReasonDialog(CTkToplevel):
     def __init__(self, master):
         super().__init__(master)
@@ -1510,13 +1511,17 @@ class PurchasingManagerScreen(CTkFrame):
                     new_so_status = 'PO Sent'
                     cursor.execute("""
                         UPDATE commissions SET status = %s 
-                        WHERE so_number = %s AND is_active = 1 AND status NOT IN ('Edit Requested', 'Edit Approved', 'Edit Review')
-                    """, (new_so_status, so_number))
+                        WHERE so_number = %s AND is_active = 1
+                          AND status NOT IN ('Edit Requested', 'Edit Approved', 'Edit Review', 'HR Verified', 'Paid')
+                          AND status NOT IN %s  -- SO ฝั่งเซลส์ (เช่นถูกตีกลับ) ห้ามดันไปหา HR
+                    """, (new_so_status, so_number, SALES_SIDE_STATUSES))
                     # <<< END: สิ้นสุดการแก้ไข >>>
+                    # SO ที่ยังเป็น HR Verified/Paid ตรงนี้ (เช่น กรรมการแก้ PO) ไม่ย้อนสถานะ และไม่ต้องแจ้ง HR
+                    forwarded = cursor.rowcount > 0
 
                     # สร้าง Notification แจ้งเตือนฝ่าย HR
                     cursor.execute("SELECT sale_key FROM sales_users WHERE role = 'HR' AND status = 'Active'")
-                    hr_keys = [row[0] for row in cursor.fetchall()]
+                    hr_keys = [row[0] for row in cursor.fetchall()] if forwarded else []
                     
                     message = f"SO: {so_number} มี PO ที่อนุมัติครบแล้ว รอการตรวจสอบจากท่าน"
                     for hr_key in hr_keys:

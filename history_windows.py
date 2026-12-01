@@ -18,7 +18,7 @@ from customtkinter import (
 )
 
 import utils
-from post_verify_alerts import record_po_edit_by_id
+from post_verify_alerts import po_snapshot, record_po_edit_if_changed, SALES_SIDE_STATUSES
 from paid_lock import is_po_paid, is_commission_paid, warn_locked
 from custom_widgets import DateSelector
 from utils import FormattedNumericEntry, RejectionReasonDialog
@@ -1686,7 +1686,7 @@ class PurchaseDetailWindow(CTkToplevel):
                 so_number = self.po_data.get('so_number')
                 if so_number:
                     # คืนสถานะ SO กลับไปเป็น 'PO In Progress' เพื่อให้ PU รู้ว่าต้องจัดการต่อ
-                    cursor.execute("UPDATE commissions SET status = 'PO In Progress' WHERE so_number = %s AND is_active = 1 AND status NOT IN ('Edit Requested', 'Edit Approved', 'Edit Review')", (so_number,))
+                    cursor.execute("UPDATE commissions SET status = 'PO In Progress' WHERE so_number = %s AND is_active = 1 AND status NOT IN ('Edit Requested', 'Edit Approved', 'Edit Review') AND status NOT IN %s", (so_number, SALES_SIDE_STATUSES))
                 
                 if po_creator_key:
                     # สร้าง Notification แจ้งเตือนคนสร้าง PO
@@ -1748,6 +1748,8 @@ class PurchaseDetailWindow(CTkToplevel):
                     if entry and hasattr(entry, 'get_date'):
                         return entry.get_date()
                     return None
+
+                snapshot_before = po_snapshot(cursor, self.purchase_id)   # เทียบหลังบันทึกว่าแก้จริงไหม
 
                 # Helper ดึงค่าตัวเลข
                 def get_num(key):
@@ -1830,14 +1832,6 @@ class PurchaseDetailWindow(CTkToplevel):
                     get_num('bill_discount'),
                     self.purchase_id
                 ))
-
-                # PO ที่ถูกแก้หลัง HR ตรวจ/จ่ายแล้ว → แจ้ง Director/HR (HR Verified กลับไปรอตรวจใหม่)
-                try:
-                    _old_gt = float((self.po_data or {}).get('grand_total') or 0)
-                    record_po_edit_by_id(cursor, self.purchase_id, self.app_container.current_user_key,
-                                         f"ยอดจ่ายซัพ (Grand Total) {_old_gt:,.2f} → {float(grand_total or 0):,.2f}")
-                except Exception as _pv_err:
-                    print(f"post-verify alert (PO edit) error: {_pv_err}")
 
                 # ... (ส่วน PART 2: ITEMS และ PART 3: PAYMENTS ปล่อยไว้เหมือนเดิมได้เลยครับ ไม่ต้องแก้) ...
                 # ... แต่เพื่อให้ชัวร์ คุณก๊อปปี้ส่วนล่างของฟังก์ชันเดิมมาต่อท้ายตรงนี้ได้เลย ...
@@ -1923,6 +1917,15 @@ class PurchaseDetailWindow(CTkToplevel):
                             (purchase_order_id, payment_type, amount, payment_date, bank_name, bank_account_number, bank_account_type)
                             VALUES (%s, %s, %s, %s, %s, %s, %s)
                         """, (self.purchase_id, p_type, amount, p_date, bank, acc_num, acc_type))
+
+                # PO ที่ถูกแก้หลัง HR ตรวจ/จ่ายแล้ว → แจ้ง Director/HR (HR Verified กลับไปรอตรวจใหม่)
+                # กดบันทึกโดยไม่เปลี่ยนค่า = ไม่นับ
+                try:
+                    _old_gt = float((self.po_data or {}).get('grand_total') or 0)
+                    record_po_edit_if_changed(cursor, self.purchase_id, snapshot_before, self.app_container.current_user_key,
+                                              f"ยอดจ่ายซัพ (Grand Total) {_old_gt:,.2f} → {float(grand_total or 0):,.2f}")
+                except Exception as _pv_err:
+                    print(f"post-verify alert (PO edit) error: {_pv_err}")
 
             conn.commit()
             messagebox.showinfo("สำเร็จ", "บันทึกข้อมูล PO เรียบร้อยแล้ว", parent=self)
@@ -2843,6 +2846,7 @@ class SOPopupWindow(CTkToplevel):
             'shipping_vat_option_var', 
             'credit_card_fee_vat_option_var',
             'relocation_cost_vat_option',  # <--- ตัวที่ทำให้เกิด Error
+            'brokerage_vat_option_var',
             'delivery_type_var'
         ]
         
@@ -2870,7 +2874,8 @@ class SOPopupWindow(CTkToplevel):
             'card_fee_vat_calc_var', 'relocation_vat_calc_var',
             'payment_total_var', 'so_grand_total_var', 'difference_amount_var',
             'cash_required_total_var', 'so_vs_payment_result_var', 'cash_verification_result_var',
-            'cash_service_total_var'  # 🟢 เพิ่มตัวแปรนี้เข้ามาบรรทัดนี้ครับ!
+            'cash_service_total_var',  # 🟢 เพิ่มตัวแปรนี้เข้ามาบรรทัดนี้ครับ!
+            'brokerage_vat_calc_var', 'diff_after_brokerage_var'
         ]
         for var_name in calc_vars:
             if var_name not in self.so_shared_vars:
@@ -3011,7 +3016,7 @@ class SOPopupWindow(CTkToplevel):
         # Section 3: Shipping Cost
         f3 = self._create_so_section_frame(parent_frame, "ค่าจัดส่ง")
         self._add_item_row_with_vat(f3, "ค่าจัดส่ง:", 'shipping_cost_entry', 'shipping_vat_option_var', 'shipping_vat_calc_var', 1)
-        self._add_form_row(f3, "วันที่จัดส่ง:", DateSelector(f3, dropdown_style=self.dropdown_style), 'delivery_date_selector', 2)
+        self._add_form_row(f3, "วันที่จัดส่ง:", DateSelector(f3, dropdown_style=self.dropdown_style, allow_empty=True), 'delivery_date_selector', 2)
 
         # Section 4: Delivery Note
         f4 = self._create_so_section_frame(parent_frame, "Delivery Note")
@@ -3025,8 +3030,8 @@ class SOPopupWindow(CTkToplevel):
         self._add_form_row(f4, "การจัดส่ง:", CTkOptionMenu(f4, variable=self.so_shared_vars['delivery_type_var'], values=delivery_options, **self.dropdown_style), 'delivery_type_menu', 1)
         self._add_form_row(f4, "Location เข้ารับ:", CTkEntry(f4, placeholder_text="ใส่ อำเภอ, จังหวัด หรือ Google map link"), 'pickup_location_entry', 2)
         self._add_item_row_with_vat(f4, "ค่าย้าย:", 'relocation_cost_entry', 'relocation_cost_vat_option', 'relocation_vat_calc_var', 3)
-        self._add_form_row(f4, "วันที่ย้ายเข้าคลัง:", DateSelector(f4, dropdown_style=self.dropdown_style), 'date_to_wh_selector', 4)
-        self._add_form_row(f4, "วันที่จัดส่งลูกค้า:", DateSelector(f4, dropdown_style=self.dropdown_style), 'date_to_customer_selector', 5)
+        self._add_form_row(f4, "วันที่ย้ายเข้าคลัง:", DateSelector(f4, dropdown_style=self.dropdown_style, allow_empty=True), 'date_to_wh_selector', 4)
+        self._add_form_row(f4, "วันที่จัดส่งลูกค้า:", DateSelector(f4, dropdown_style=self.dropdown_style, allow_empty=True), 'date_to_customer_selector', 5)
         self._add_form_row(f4, "ทะเบียนเข้ารับ:", CTkEntry(f4), 'pickup_rego_entry', 6)
 
         vehicle_options = [
@@ -3051,7 +3056,7 @@ class SOPopupWindow(CTkToplevel):
         self._add_item_row_with_vat(f5, "ค่าธรรมเนียมบัตร:", 'credit_card_fee_entry', 'credit_card_fee_vat_option_var', 'card_fee_vat_calc_var', 1)
         self._add_form_row(f5, "ค่าธรรมเนียมโอน:", NumericEntry(f5), 'transfer_fee_entry', 2)
         self._add_form_row(f5, "ภาษีหัก ณ ที่จ่าย:", NumericEntry(f5), 'wht_fee_entry', 3)
-        self._add_form_row(f5, "ค่านายหน้า:", NumericEntry(f5), 'brokerage_fee_entry', 4)
+        self._add_item_row_with_vat(f5, "ค่านายหน้า:", 'brokerage_fee_entry', 'brokerage_vat_option_var', 'brokerage_vat_calc_var', 4)
         
         # 🟢 [แก้ไข] เปลี่ยนของแถมเป็น CTkEntry ให้พิมพ์ตัวหนังสือได้
         self._add_form_row(f5, "ของแถมใน SO (Vat):", CTkEntry(f5), 'giveaway_vat_entry', 5)
@@ -3062,16 +3067,17 @@ class SOPopupWindow(CTkToplevel):
         f6 = self._create_so_section_frame(parent_frame, "รายละเอียดการโอนชำระ")
         
         self._add_form_row(f6, "ยอดโอนชำระ 1:", NumericEntry(f6), 'payment1_amount_entry', 1)
-        self._add_form_row(f6, "วันที่ชำระ 1:", DateSelector(f6, dropdown_style=self.dropdown_style), 'payment1_date_selector', 2)
+        self._add_form_row(f6, "วันที่ชำระ 1:", DateSelector(f6, dropdown_style=self.dropdown_style, allow_empty=True), 'payment1_date_selector', 2)
         
         self._add_form_row(f6, "ยอดโอนชำระ 2:", NumericEntry(f6), 'payment2_amount_entry', 3)
-        self._add_form_row(f6, "วันที่ชำระ 2:", DateSelector(f6, dropdown_style=self.dropdown_style), 'payment2_date_selector', 4)
+        self._add_form_row(f6, "วันที่ชำระ 2:", DateSelector(f6, dropdown_style=self.dropdown_style, allow_empty=True), 'payment2_date_selector', 4)
         
         # Section 7: SO Summary
         f7 = self._create_so_section_frame(parent_frame, "SO สรุปยอดรวม VAT")
         self._add_form_row(f7, "ยอดรวมที่ต้องชำระ:", CTkLabel(f7, textvariable=self.so_shared_vars['so_grand_total_var']), 'grand_total_display', 1)
         self._add_form_row(f7, "ตรวจสอบยอด SO vs โอน:", CTkLabel(f7, textvariable=self.so_shared_vars['so_vs_payment_result_var']), 'so_check_display', 2)
         self._add_form_row(f7, "ผลต่าง:", CTkLabel(f7, textvariable=self.so_shared_vars['difference_amount_var']), 'difference_display', 3)
+        self._add_form_row(f7, "ค่านายหน้าที่รวมในยอด:", CTkLabel(f7, textvariable=self.so_shared_vars['diff_after_brokerage_var']), 'diff_after_brokerage_display', 4)
 
         # Section 8: Cash Verification
         f8 = self._create_so_section_frame(parent_frame, "ตรวจสอบยอดชำระเงินสด")
@@ -3108,7 +3114,7 @@ class SOPopupWindow(CTkToplevel):
             'sales_service_vat_option', 'cutting_drilling_fee_vat_option',
             'other_service_fee_vat_option', 'shipping_vat_option_var',
             'credit_card_fee_vat_option_var',
-            'relocation_cost_vat_option' 
+            'relocation_cost_vat_option', 'brokerage_vat_option_var'
         ]
         for key in radio_vars_keys:
             if key in self.so_shared_vars and isinstance(self.so_shared_vars[key], tk.StringVar):
@@ -3170,7 +3176,15 @@ class SOPopupWindow(CTkToplevel):
                 display_var.set(f"VAT: {item_vat:,.2f}")
 
         # --- 3. คำนวณยอดรวมที่ต้องชำระโอน (Grand Total ฝั่ง VAT) ---
-        final_grand_total = (total_vatable_base + total_vat + transfer_fee) - wht
+        # ค่านายหน้าที่ลูกค้าโอนมาด้วย ต้องอยู่ในยอดที่ต้องชำระ: VAT = บวก 7% ในยอดโอน, CASH = บวกในยอดเงินสด
+        # (แสดงผลเท่านั้น ค่า difference_amount ที่บันทึกยังคิดแบบเดิม สูตรค่าคอมหักค่านายหน้าจากกำไรเอง)
+        brokerage = get_float_from_entry('brokerage_fee_entry')
+        brokerage_vat_var = w_vars.get('brokerage_vat_option_var')
+        is_cash_brokerage = bool(brokerage_vat_var) and brokerage_vat_var.get() == "CASH"
+        brokerage_transfer = 0.0 if is_cash_brokerage else round(brokerage * 1.07, 2)
+        brokerage_in_cash = brokerage if is_cash_brokerage else 0.0
+
+        final_grand_total = (total_vatable_base + total_vat + transfer_fee) - wht + brokerage_transfer
         w_vars['so_grand_total_var'].set(f"{final_grand_total:,.2f}")
 
         # --- 4. คำนวณส่วนต่างการโอน ---
@@ -3198,6 +3212,13 @@ class SOPopupWindow(CTkToplevel):
 
         set_check_result('so_check_display', w_vars.get('so_vs_payment_result_var'), so_vs_payment_diff, "ยอดโอนเกิน", "ยอดโอนขาด")
 
+        if w_vars.get('brokerage_vat_calc_var'):
+            w_vars['brokerage_vat_calc_var'].set(f"VAT: {brokerage_transfer - brokerage if brokerage_transfer else 0:,.2f}")
+        if w_vars.get('diff_after_brokerage_var'):
+            w_vars['diff_after_brokerage_var'].set(
+                "-" if not brokerage else
+                f"{brokerage_in_cash:,.2f} (เงินสด)" if is_cash_brokerage else f"{brokerage_transfer:,.2f} (รวม VAT)")
+
         # --- 6. คำนวณยอดเงินสด (Cash) 🟢 แก้ไข: เพิ่มการแสดงผลยอดรวมบริการเงินสด ---
         
         # แสดงยอดรวมค่าบริการที่ติ๊ก "CASH" ทั้งหมด ออกมาที่หน้าจอ
@@ -3206,7 +3227,7 @@ class SOPopupWindow(CTkToplevel):
         cash_product_val = get_float_from_entry('cash_product_input_entry')
         
         # ยอดเงินสดที่ต้องจ่ายทั้งหมด = ค่าสินค้าเงินสด + ค่าบริการเงินสด
-        cash_required_total = cash_product_val + total_cashable_services
+        cash_required_total = cash_product_val + total_cashable_services + brokerage_in_cash
         w_vars['cash_required_total_var'].set(f"{cash_required_total:,.2f}")
         
         # ตรวจสอบส่วนต่างเงินสด
@@ -3288,9 +3309,10 @@ class SOPopupWindow(CTkToplevel):
             'payment_no_vat': 'payment_no_vat_entry',
             
             'date_to_customer': 'date_to_customer_selector', 'pickup_registration': 'pickup_rego_entry',
-            'relocation_cost_vat_option': 'relocation_cost_vat_option'
+            'relocation_cost_vat_option': 'relocation_cost_vat_option',
+            'brokerage_vat_option': 'brokerage_vat_option_var'
         }
-        
+
         for key, widget in self.popup_widgets.items():
             if isinstance(widget, (CTkEntry, NumericEntry, AutoCompleteEntry)): set_val(widget, "")
             elif isinstance(widget, DateSelector): set_val(widget, None)
@@ -3312,11 +3334,13 @@ class SOPopupWindow(CTkToplevel):
             set_val(self.popup_widgets.get('payment1_date_selector'), val_p1_date)
             set_val(self.popup_widgets.get('payment2_date_selector'), val_p2_date)
         
+        if self.so_shared_vars['brokerage_vat_option_var'].get() != "CASH":
+            self.so_shared_vars['brokerage_vat_option_var'].set("VAT")
         self.update_idletasks()
         self._so_update_final_calculations()
 
         if data is not None:
-            c_month = data.get('commission_month')
+            c_month= data.get('commission_month')
             c_year = data.get('commission_year')
             
             if pd.notna(c_month) and c_month:
@@ -3410,6 +3434,7 @@ class SOPopupWindow(CTkToplevel):
             'shipping_vat_option_var': 'shipping_vat_option', 
             'credit_card_fee_vat_option_var': 'credit_card_fee_vat_option',
             'relocation_cost_vat_option': 'relocation_cost_vat_option',
+            'brokerage_vat_option_var': 'brokerage_vat_option',
             'unloading_status_var': 'unloading_status',
             'vehicle_type_var': 'vehicle_type'
         }
@@ -4112,6 +4137,8 @@ class TransportEditDialog(CTkToplevel):
                 # ส่วนต่าง Total Cost (เฉพาะค่าของ+ค่าบริการ ไม่เกี่ยวกับว่าใครจ่าย)
                 diff_total_cost = (new_cut_cost - old_cut_cost) 
 
+                snapshot_before = po_snapshot(cursor, self.po_id)
+
                 # 5. Update SQL (อัปเดตทุกฟิลด์ให้ครบ)
                 cursor.execute("""
                     UPDATE purchase_orders SET 
@@ -4146,8 +4173,8 @@ class TransportEditDialog(CTkToplevel):
 
                 # PO ที่ถูกแก้ค่าขนส่ง/ค่าตัดหลัง HR ตรวจ/จ่ายแล้ว → แจ้ง Director/HR
                 try:
-                    record_po_edit_by_id(cursor, self.po_id, user,
-                                         f"แก้ค่าขนส่ง/ค่าตัด (ผลต่างยอดจ่ายซัพ {diff_grand_total:+,.2f})")
+                    record_po_edit_if_changed(cursor, self.po_id, snapshot_before, user,
+                                              f"แก้ค่าขนส่ง/ค่าตัด (ผลต่างยอดจ่ายซัพ {diff_grand_total:+,.2f})")
                 except Exception as _pv_err:
                     print(f"post-verify alert (transport edit) error: {_pv_err}")
 

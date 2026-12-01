@@ -47,7 +47,7 @@ from po_selection_dialog import POSelectionDialog
 from super_supplier_list import SuggestedSupplierPopup, SuperSupplierTab
 from markup_guide_screen import MarkupGuideTab
 import utils
-from post_verify_alerts import sync_so_status_after_po_save
+from post_verify_alerts import sync_so_status_after_po_save, sales_side_warning
 from paid_lock import cur_is_so_paid, cur_is_po_paid, LOCK_MSG
 
 # 🟢 พจนานุกรมแปลสถานะเป็นภาษาไทย (เอาไว้แสดงผลบนหน้าจอ UI)
@@ -556,11 +556,13 @@ class MyTasksWindow(CTkToplevel):
                 # ── sync commissions.status → 'PO Sent' ───────────────────
                 # _save_po() ทำอยู่แล้ว แต่ _submit_draft (ส่งจาก Tasks Window)
                 # ลืม update → commission ค้างเป็น 'PO In Progress' แม้ส่ง PO แล้ว
+                so_warning = ""
                 if so_number:
                     # กฎใหม่: ไม่ดึงสถานะ SO ถอยหลังมั่ว (Paid ไม่แตะ / HR Verified กลับไปรอ HR ตรวจใหม่ + แจ้ง Director/HR)
-                    sync_so_status_after_po_save(
+                    so_status = sync_so_status_after_po_save(
                         cursor, so_number, po_number, False,
                         getattr(self.purchasing_screen, 'user_key', None), detail="ส่ง PO จากหน้างานของฉัน")
+                    so_warning = sales_side_warning(so_number, so_status)
 
                 cursor.execute("SELECT sale_key, role FROM sales_users WHERE role IN ('Purchasing Manager', 'Manager', 'Director') AND status = 'Active'")
                 managers = cursor.fetchall()
@@ -576,6 +578,8 @@ class MyTasksWindow(CTkToplevel):
                     )
 
             conn.commit()
+            if so_warning:
+                messagebox.showwarning("SO ไม่ได้อยู่ฝั่งจัดซื้อ", so_warning, parent=self)
             self.load_tasks()
             messagebox.showinfo("สำเร็จ", f"ส่ง PO: {po_number} เรียบร้อยแล้ว", parent=self)
 
@@ -3321,11 +3325,13 @@ class PurchasingScreen(CTkFrame):
 
                     # [🔥 แก้ไข Indent ใหม่] ให้บังคับสถานะ Draft ได้ถูกต้อง
                     so_number_to_update = header.get("so_number")
+                    so_warning = ""
                     if so_number_to_update:
                         # กฎใหม่: ไม่ดึงสถานะ SO ถอยหลังมั่ว (Paid ไม่แตะ / HR Verified กลับไปรอ HR ตรวจใหม่ + แจ้ง Director/HR)
-                        sync_so_status_after_po_save(
+                        so_status = sync_so_status_after_po_save(
                             cursor, so_number_to_update, header.get("po_number"), status == 'Draft',
                             self.user_key, detail=("แก้ไข PO เดิม" if self.editing_po_id else "เพิ่ม PO ใหม่"))
+                        so_warning = sales_side_warning(so_number_to_update, so_status)
                     
                     if status == 'Pending Approval':
                         self._create_initial_approval_notification(cursor, new_po_id)
@@ -3341,7 +3347,7 @@ class PurchasingScreen(CTkFrame):
                 except Exception as update_err:
                     print(f"Could not update last price/weight: {update_err}")
 
-                return {"success": True, "po_id": new_po_id, "status": status}
+                return {"success": True, "po_id": new_po_id, "status": status, "so_warning": so_warning}
 
             except Exception as e:
                 if conn: conn.rollback()
@@ -3354,6 +3360,8 @@ class PurchasingScreen(CTkFrame):
             hide_loading_message(loading_label)
             self._enable_buttons(save_buttons)
             messagebox.showinfo("สำเร็จ", f"บันทึก PO เป็น '{result['status']}' สำเร็จ", parent=self)
+            if result.get("so_warning"):
+                messagebox.showwarning("SO ไม่ได้อยู่ฝั่งจัดซื้อ", result["so_warning"], parent=self)
             try: self._load_product_master_data()
             except: pass
 

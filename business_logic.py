@@ -147,6 +147,29 @@ def excess_deducts_from_sales(period):
         return False
 
 
+# ตั้งแต่รอบ พ.ย. 2569 ค่านายหน้า (VAT = รวม VAT 7%, CASH = เต็มจำนวน) หักจาก "กำไร" ราย SO (PM/กรรมการ)
+# และเลิกหักค่านายหน้าตอนคิดค่าคอมรวมแบบเดิม ไม่งั้นหัก 2 ครั้ง ; รอบก่อนหน้าคิดแบบเดิม
+BROKERAGE_FROM_PROFIT_START = (2026, 11)
+
+
+def brokerage_deducts_from_profit(period):
+    if not period:
+        return False
+    try:
+        return (int(period[0]), int(period[1])) >= BROKERAGE_FROM_PROFIT_START
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def brokerage_cost(df):
+    """ค่านายหน้าที่เป็นต้นทุนของแต่ละ SO ; ไม่ระบุตัวเลือก = VAT"""
+    fee = pd.to_numeric(df['brokerage_fee'], errors='coerce').fillna(0)
+    option = (df['brokerage_vat_option'] if 'brokerage_vat_option' in df.columns
+              else pd.Series('VAT', index=df.index))
+    is_cash = option.fillna('VAT').astype(str).str.strip().str.upper().isin(['CASH', 'NO VAT'])
+    return fee.where(is_cash, fee * 1.07).round(2)
+
+
 _EXCESS_SRC_COLS = ['sales_before_excess', 'excess_deducted_from_sales']
 _EXCESS_LABELS = {
     'sales_before_excess': 'ยอดขายก่อนหัก',
@@ -173,11 +196,15 @@ def _place_excess_cols(bd_df, sales_label):
 def _excess_debug_rows(df, label_key, label_val):
     """แถวอธิบายในหน้า "ขั้นตอนการคำนวณ": ยอดขายก่อนหัก → ส่วนเกินที่หัก → (ยอดขายหลังหักคือบรรทัดยอดขายรวมที่ตามมา)
     มีเฉพาะรอบที่ใช้กฎใหม่ (ตั้งแต่ พ.ย. 2026)"""
+    rows = []
+    if 'brokerage_deducted' in df.columns and float(df['brokerage_deducted'].sum()) > 0:
+        rows.append({label_key: "ค่านายหน้า (VAT = รวม VAT) หักจากกำไรของ SO แล้ว",
+                     label_val: f"{float(df['brokerage_deducted'].sum()):,.2f}"})
     if 'sales_before_excess' not in df.columns or 'excess_deducted_from_sales' not in df.columns:
-        return []
+        return rows
     before = float(pd.to_numeric(df['sales_before_excess'], errors='coerce').fillna(0).sum())
     excess = float(pd.to_numeric(df['excess_deducted_from_sales'], errors='coerce').fillna(0).sum())
-    return [
+    return rows + [
         {label_key: "ยอดขายรวมก่อนหัก (ยอดขายจริงของ SO)", label_val: f"{before:,.2f}"},
         {label_key: "(-) หักส่วนเกินค่าส่ง/ค่าตัด-เจาะ (PO > SO) ออกจากยอดขาย", label_val: f"{excess:,.2f}"},
     ]
@@ -193,6 +220,7 @@ def calculate_monthly_commission(plan_name, comm_df, sales_target=0, operating_f
     """
     total_brokerage_fee = 0.0
     excess_from_sales = excess_deducts_from_sales(period)
+    brokerage_from_profit = brokerage_deducts_from_profit(period)
 
     # --- เตรียมตัวแปรสำหรับสรุปผลสุดท้าย (Incentive/Deduction) ---
     if incentives is None: incentives = {}
@@ -284,6 +312,11 @@ def calculate_monthly_commission(plan_name, comm_df, sales_target=0, operating_f
                             - deduct_shipping_total \
                             - df['excess_cutting']
 
+        # ค่านายหน้าเป็นต้นทุนของ SO (คิดกำไรใหม่จากต้นทางทุกครั้ง เรียกซ้ำได้ไม่หักซ้อน)
+        if brokerage_from_profit:
+            df['brokerage_deducted'] = brokerage_cost(df)
+            df['profit'] = df['profit'] - df['brokerage_deducted']
+
         df['margin'] = (df['profit'] / df['sales_service_amount'].replace(0, np.nan)) * 100
         df['margin'] = df['margin'].fillna(0)
 
@@ -319,7 +352,7 @@ def calculate_monthly_commission(plan_name, comm_df, sales_target=0, operating_f
             initial_commission = commission_normal + commission_below
             
             brokerage = pd.to_numeric(comm_df['brokerage_fee'], errors='coerce').fillna(0)
-            total_brokerage_fee = brokerage.sum()
+            total_brokerage_fee = 0.0 if brokerage_from_profit else brokerage.sum()
             
             calculated_commission = max(0, initial_commission - total_brokerage_fee - OPERATING_FEE)
 
@@ -528,7 +561,7 @@ def calculate_monthly_commission(plan_name, comm_df, sales_target=0, operating_f
         commission_below_t2 = total_below_tier2_sales * 0.0050
         below_tier_commission = commission_below_t1 + commission_below_t2
 
-        total_brokerage_fee = po_grouped_df['brokerage_fee'].sum()
+        total_brokerage_fee = 0.0 if brokerage_from_profit else po_grouped_df['brokerage_fee'].sum()
         OPERATING_FEE = 100000.00 if operating_fee is None else operating_fee
         commission_base = max(0, total_standard_sales - total_brokerage_fee - OPERATING_FEE)
         
@@ -750,7 +783,7 @@ def calculate_monthly_commission(plan_name, comm_df, sales_target=0, operating_f
         total_sales = tier1_sales + tier2_sales + tier3_sales
         
         OPERATING_FEE = 100000.00 if operating_fee is None else operating_fee
-        total_brokerage = comm_df['brokerage_fee'].sum()
+        total_brokerage = 0.0 if brokerage_from_profit else comm_df['brokerage_fee'].sum()
         total_deduction = OPERATING_FEE + total_brokerage
 
         comm_t1, comm_t2, comm_t3, calculated_commission = 0, 0, 0, 0
@@ -934,7 +967,7 @@ def calculate_monthly_commission(plan_name, comm_df, sales_target=0, operating_f
 
         if total_sales >= min_sales_target:
             brokerage = pd.to_numeric(comm_df['brokerage_fee'], errors='coerce').fillna(0)
-            total_brokerage_fee = brokerage.sum()
+            total_brokerage_fee = 0.0 if brokerage_from_profit else brokerage.sum()
             
             total_deduction_to_cascade = OPERATING_FEE + total_brokerage_fee
 

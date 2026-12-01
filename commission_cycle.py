@@ -58,6 +58,22 @@ def load_cycles(engine):
     return out
 
 
+def spanned(cycles, d1, d2):
+    """[(รอบ, จำนวนวันของช่วง d1–d2 ที่อยู่ในรอบนั้น)] เรียงตามวันที่"""
+    out = []
+    for c in cycles:
+        days = (min(d2, c["end_date"]) - max(d1, c["start_date"])).days + 1
+        if days > 0:
+            out.append((c, days))
+    return sorted(out, key=lambda x: x[0]["start_date"])
+
+
+def dominant_cycle(cycles, d1, d2):
+    """รอบที่ช่วง d1–d2 ครอบวันมากที่สุด (เท่ากันเอารอบหลัง) ; ไม่มีรอบครอบเลยคืน None"""
+    found = spanned(cycles, d1, d2)
+    return max(found, key=lambda x: (x[1], x[0]["start_date"]))[0] if found else None
+
+
 def round_of(cycle):
     """(เดือน, ปี ค.ศ.) ของรอบค่าคอมที่ระบุในใบ SO (commissions.commission_month/year)
     ช่วงพิเศษไม่มีช่องรอบในใบ SO → None (นับตามวันที่แทน)"""

@@ -67,7 +67,8 @@ def range_info(cycles, d1, d2, holidays, personal_total):
         target += cache[key][0]
         if cache[key][1] not in sources:
             sources.append(cache[key][1])
-    return dict(work_days=n, target=target, source=" + ".join(sources) or "ไม่มีเป้า", crosses_special=special)
+    return dict(work_days=n, target=target, source=" + ".join(sources) or "ไม่มีเป้า", crosses_special=special,
+                spans=[(c["name_th"], days) for c, days in cc.spanned(cycles, d1, d2)])
 
 
 SUMMARY_COLUMNS = ["ยอดขายสินค้า (ไม่รวม VAT)", "ค่าส่ง/ตัด/เจาะ (ไม่รวม VAT)", "รวมทั้งบิล (รวม VAT)", "จำนวนบิล",
@@ -233,6 +234,8 @@ class FilterBar(CTkFrame):
         span = th_date(d1) if d1 == d2 else f"{th_date(d1)} – {th_date(d2)}"
         tgt = f"เป้าของช่วง {info['target']:,.0f} ({info['source']})" if info["target"] else f"ไม่มีเป้า ({info['source']})"
         text = f"ช่วงที่ดู {span} · วันทำงาน {info['work_days']} วัน · {tgt}"
+        if self.mode.get() == MODE_RANGE and len(info.get("spans", ())) > 1:
+            text += " · คร่อมรอบ: " + ", ".join(f"{name} {days} วัน" for name, days in info["spans"])
         if info["crosses_special"]:
             text += " · ⚠ ช่วงนี้มีช่วงพิเศษ 26–31 ธ.ค. (ไม่มีเป้า)"
         self.info.configure(text=text)
