@@ -11,11 +11,20 @@ def test_product_type():
     assert pt(warehouses=["คสค.00"]) == so.TRADE
     assert pt(warehouses=["คสค. 02", "คสค.03", "04"]) == so.STOCK
     assert pt(warehouses=["00", "คสค.03"]) == so.MIXED
-    assert pt(warehouses=["01"], order_pur="1112-12 A") == so.UNKNOWN
+    assert pt(warehouses=["01"], order_pur="1112-12 A") == so.TRADE         # ไม่มีรหัสคลังที่รู้จัก → ดูช่อง Order Pur
     assert pt(order_pur="stock") == so.STOCK and pt(order_pur="ST") == so.STOCK
     assert pt("สินค้าสั่งผลิต", ["คสค.00"], is_project=True) == so.MTO
     assert pt("สินค้าเทรด", is_project=True) == so.PROJECT
     assert pt(float("nan")) == so.UNKNOWN
+
+
+def test_type_from_order_pur_sales_convention():
+    f = so.type_from_order_pur
+    assert f("ST") == f("Stock") == f("stock") == so.STOCK
+    assert f("1117-06 K+P") == f("0915-05 K") == f("0826-02 A Rev.1") == f("0815-03 P / 0814 04 P") == so.TRADE
+    assert f("1006-05 K + Stock") == f("ST+APC") == f("stock+0909-05 A") == so.MIXED
+    assert f("") == f("  ") == f(None) == so.UNKNOWN
+    assert so.product_type(warehouses=["คสค.00"], order_pur="ST") == so.TRADE   # มี PO แล้ว ยึดรหัสคลังใน PO
 
 
 def test_purchase_label_vat_and_pay():

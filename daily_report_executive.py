@@ -616,7 +616,7 @@ class ExecutiveDailyBoard(CTkFrame):
 
     def _open_detail(self, so_number):
         import so_overview
-        so_overview.SODetailWindow(self, self.app_container, so_number)
+        so_overview.SODetailWindow(self, self.app_container, so_number, on_change=getattr(self, "load_data", None))
 
     def _draw_todo(self, x, y, w):
         bc = self.board

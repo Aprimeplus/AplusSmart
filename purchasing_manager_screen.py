@@ -30,7 +30,7 @@ from super_supplier_list import SuperSupplierTab   # <-- Demo Tab
 from markup_guide_screen import MarkupGuideTab     # <-- Markup Guide (T1-T5 ต่อ SKU)
 
 
-from post_verify_alerts import SALES_SIDE_STATUSES
+import po_approval
 class RejectionReasonDialog(CTkToplevel):
     def __init__(self, master):
         super().__init__(master)
@@ -1419,127 +1419,29 @@ class PurchasingManagerScreen(CTkFrame):
         return card
     
     def _approve_po(self, po_id, confirm=True):
-        """(เวอร์ชันแก้ไข) อนุมัติ PO ในขั้นตอนเดียว"""
-        
+        """อนุมัติ PO ในขั้นตอนเดียว (ตรรกะอยู่ใน po_approval.py ใช้ร่วมกับหน้ารายละเอียด PO / SO)"""
         if confirm and not messagebox.askyesno("ยืนยันการอนุมัติ", f"คุณต้องการอนุมัติ PO ID: {po_id} ใช่หรือไม่?", parent=self):
             return
-        
-        conn = self.app_container.get_connection()
         try:
-            with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cursor:
-                # ดึงข้อมูล SO Number และสถานะปัจจุบัน
-                cursor.execute("SELECT so_number, approval_status FROM purchase_orders WHERE id = %s", (po_id,))
-                po = cursor.fetchone()
-                if not po:
-                    messagebox.showerror("ผิดพลาด", "ไม่พบ PO ที่ต้องการอนุมัติ", parent=self)
-                    return
-                
-                so_number = po['so_number']
-                current_status = po['approval_status']
-
-                # --- START: แก้ไข Logic การอนุมัติให้ง่ายขึ้น ---
-                # ตรวจสอบว่า PO อยู่ในสถานะที่อนุมัติได้หรือไม่
-                allowed_statuses = ['Pending Mgr 1']
-                if self.user_role == 'Director':
-                    allowed_statuses.append('Pending Director')
-
-                if current_status not in allowed_statuses:
-                    messagebox.showinfo("ข้อมูลล่าสุด", f"PO นี้ไม่อยู่ในสถานะที่รออนุมัติจากคุณ (สถานะปัจจุบัน: {current_status})", parent=self)
-                    self._load_data()
-                    return
-
-                # อัปเดตสถานะเป็น Approved ทันที
-                set_clauses = "status = %s, approval_status = %s, last_modified_by = %s"
-                params = ["Approved", "Approved", self.user_key]
-
-                if self.user_role == 'Director':
-                    set_clauses += ", approver_director_key = %s, approval_date_director = %s"
-                    params.extend([self.user_key, datetime.now()])
-                else: # Purchasing Manager
-                    set_clauses += ", approver_manager1_key = %s, approval_date_manager1 = %s"
-                    params.extend([self.user_key, datetime.now()])
-                
-                params.append(po_id)
-                sql_query = f"UPDATE purchase_orders SET {set_clauses} WHERE id = %s"
-                cursor.execute(sql_query, tuple(params))
-                # --- END ---
-
-            conn.commit()
-            
-            if confirm:
-                messagebox.showinfo("สำเร็จ", "อนุมัติรายการเรียบร้อยแล้ว", parent=self)
-            
-            self._update_ui_after_action(po_id, so_number)
-            
-            # <<< START: แก้ไขชื่อฟังก์ชันที่เรียกผิดตรงนี้ >>>
-            # ตรวจสอบว่า SO นี้ควรส่งต่อไปให้ Sale Manager หรือยัง
-            if so_number:
-                self._check_and_forward_so_to_sale_manager(so_number) 
-            # <<< END >>>
-
+            result, message, so_number = po_approval.approve_po(self.app_container, po_id, self.user_key, self.user_role)
         except Exception as e:
-            if conn: conn.rollback()
-            if confirm: messagebox.showerror("ผิดพลาด", f"ไม่สามารถอนุมัติได้: {e}", parent=self)
+            if confirm:
+                messagebox.showerror("ผิดพลาด", f"ไม่สามารถอนุมัติได้: {e}", parent=self)
             traceback.print_exc()
-        finally:
-            if conn: self.app_container.release_connection(conn)
-              
+            return
+        if result == po_approval.NOT_FOUND:
+            messagebox.showerror("ผิดพลาด", message, parent=self)
+            return
+        if result == po_approval.NOT_ALLOWED:
+            messagebox.showinfo("ข้อมูลล่าสุด", message, parent=self)
+            self._load_data()
+            return
+        if confirm:
+            messagebox.showinfo("สำเร็จ", message, parent=self)
+        self._update_ui_after_action(po_id, so_number)
 
     def _check_and_forward_so_to_sale_manager(self, so_number):
-        conn = self.app_container.get_connection()
-        try:
-            with conn.cursor() as cursor:
-                # ตรวจสอบจำนวน PO ทั้งหมดและที่อนุมัติแล้ว (เหมือนเดิม)
-                cursor.execute("""
-                    SELECT COUNT(id) FROM purchase_orders 
-                    WHERE so_number = %s AND status NOT IN ('Draft', 'Rejected')
-                """, (so_number,))
-                total_pos = cursor.fetchone()[0]
-
-                cursor.execute("""
-                    SELECT COUNT(id) FROM purchase_orders 
-                    WHERE so_number = %s AND status = 'Approved'
-                """, (so_number,))
-                approved_pos = cursor.fetchone()[0]
-
-                # เงื่อนไข: ถ้า PO ทุกใบของ SO นี้ถูกอนุมัติครบแล้ว
-                if total_pos > 0 and total_pos == approved_pos:
-                    print(f"All POs for SO {so_number} are approved. Forwarding to HR.")
-                    
-                    # <<< START: จุดแก้ไขสำคัญ >>>
-                    # เปลี่ยนสถานะ SO เป็น 'PO Sent' เพื่อส่งไปให้ HR
-                    new_so_status = 'PO Sent'
-                    cursor.execute("""
-                        UPDATE commissions SET status = %s 
-                        WHERE so_number = %s AND is_active = 1
-                          AND status NOT IN ('Edit Requested', 'Edit Approved', 'Edit Review', 'HR Verified', 'Paid')
-                          AND status NOT IN %s  -- SO ฝั่งเซลส์ (เช่นถูกตีกลับ) ห้ามดันไปหา HR
-                    """, (new_so_status, so_number, SALES_SIDE_STATUSES))
-                    # <<< END: สิ้นสุดการแก้ไข >>>
-                    # SO ที่ยังเป็น HR Verified/Paid ตรงนี้ (เช่น กรรมการแก้ PO) ไม่ย้อนสถานะ และไม่ต้องแจ้ง HR
-                    forwarded = cursor.rowcount > 0
-
-                    # สร้าง Notification แจ้งเตือนฝ่าย HR
-                    cursor.execute("SELECT sale_key FROM sales_users WHERE role = 'HR' AND status = 'Active'")
-                    hr_keys = [row[0] for row in cursor.fetchall()] if forwarded else []
-                    
-                    message = f"SO: {so_number} มี PO ที่อนุมัติครบแล้ว รอการตรวจสอบจากท่าน"
-                    for hr_key in hr_keys:
-                        cursor.execute("""
-                            INSERT INTO notifications (user_key_to_notify, message, is_read) 
-                            VALUES (%s, %s, FALSE)
-                        """, (hr_key, message))
-                    
-                    conn.commit()
-                else:
-                    print(f"SO {so_number} still has pending POs ({approved_pos}/{total_pos} approved). Waiting for completion.")
-                    
-        except Exception as e:
-            print(f"Error in _check_and_forward_so_to_hr: {e}") 
-            if conn: conn.rollback()
-            traceback.print_exc()
-        finally:
-            if conn: self.app_container.release_connection(conn)
+        po_approval.forward_if_all_approved(self.app_container, so_number)
 
     def _create_approval_notification(self, cursor, po_id, next_status):
         cursor.execute("SELECT po_number, approver_manager1_key, approver_manager2_key FROM purchase_orders WHERE id = %s", (po_id,))
@@ -1574,52 +1476,18 @@ class PurchasingManagerScreen(CTkFrame):
         reason = getattr(dialog, '_reason_string', None)
         if reason is None:
             return
-
-        conn = self.app_container.get_connection()
         try:
-            # <<< START: จุดที่แก้ไข >>>
-            so_number_to_update = "" # สร้างตัวแปรเปล่าไว้ก่อน
-            with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cursor:
-                
-                # 1. ดึงข้อมูล SO Number มาเก็บไว้ก่อนที่จะทำ Action
-                cursor.execute("SELECT user_key, po_number, so_number FROM purchase_orders WHERE id = %s", (po_id,))
-                po_info = cursor.fetchone()
-                if not po_info:
-                    messagebox.showerror("ผิดพลาด", "ไม่พบ PO ที่ต้องการปฏิเสธ", parent=self)
-                    return
-                
-                po_creator_key, po_number, so_number_to_update = po_info['user_key'], po_info['po_number'], po_info['so_number']
-
-                # 2. อัปเดตสถานะ PO ให้เป็น 'Rejected' และบันทึกเหตุผล (เหมือนเดิม)
-                cursor.execute("""
-                    UPDATE purchase_orders 
-                    SET status = 'Rejected', approval_status = 'Rejected', rejection_reason = %s, last_modified_by = %s
-                    WHERE id = %s
-                """, (reason.strip(), self.user_key, po_id))
-
-                # 3. สร้าง Notification (เหมือนเดิม)
-                message_to_pu = f"PO: {po_number} ของคุณถูกปฏิเสธโดย Manager\nเหตุผล: {reason.strip()}"
-                cursor.execute("INSERT INTO notifications (user_key_to_notify, message, is_read, related_po_id) VALUES (%s, %s, FALSE, %s)", 
-                               (po_creator_key, message_to_pu, po_id))
-
-                # 4. บันทึก Audit Log (เหมือนเดิม)
-                log_details = {'rejected_by': self.user_key, 'reason': reason.strip()}
-                cursor.execute("INSERT INTO audit_log (action, table_name, record_id, user_info, changes, timestamp) VALUES (%s, %s, %s, %s, %s, %s)", 
-                               ('PO Rejected', 'purchase_orders', po_id, po_creator_key, json.dumps(log_details), datetime.now()))
-
-            conn.commit()
-            messagebox.showinfo("สำเร็จ", "ปฏิเสธ PO และส่งกลับให้ฝ่ายจัดซื้อเรียบร้อยแล้ว", parent=self)
-            
-            # 5. เรียกใช้ฟังก์ชันอัปเดต UI โดยใช้ตัวแปรที่เก็บไว้
-            self._update_ui_after_action(po_id, so_number_to_update)
-            # <<< END: สิ้นสุดการแก้ไข >>>
-
+            result, message, so_number = po_approval.reject_po(self.app_container, po_id, self.user_key, reason)
         except Exception as e:
-            if conn: conn.rollback()
             messagebox.showerror("Database Error", f"เกิดข้อผิดพลาดในการปฏิเสธ PO: {e}", parent=self)
             traceback.print_exc()
-        finally:
-            if conn: self.app_container.release_connection(conn)
+            return
+        if result != po_approval.OK:
+            messagebox.showinfo("ปฏิเสธไม่ได้", message, parent=self)
+            self._load_data()
+            return
+        messagebox.showinfo("สำเร็จ", message, parent=self)
+        self._update_ui_after_action(po_id, so_number)
 
     def _update_ui_after_action(self, po_id, so_number):
         """

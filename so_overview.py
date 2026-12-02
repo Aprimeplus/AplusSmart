@@ -43,9 +43,26 @@ def product_type(lot_type=None, warehouses=(), order_pur=None, is_project=False)
         return MIXED
     if parts:
         return parts.pop()
-    if isinstance(order_pur, str) and order_pur.strip().lower() in ("st", "stock"):
-        return STOCK
-    return UNKNOWN
+    return type_from_order_pur(order_pur)
+
+
+def type_from_order_pur(order_pur):
+    """ประเภทงานจากช่อง Order Pur ที่เซลส์กรอก — ใช้เมื่อ SO ยังไม่มี PO (ยังไม่มีรหัสคลังให้ดู)
+    ธรรมเนียมของเซลส์: ST / Stock = ของในสต็อก ; เลขอ้างอิงจัดซื้อ (เช่น 1117-06 K+P) หรือชื่อซัพ = สั่งซื้อ (Trade) ;
+    เขียนทั้งสองอย่าง (เช่น 1006-05 K + Stock, ST+APC) = ผสม ; ทดสอบกับ SO ที่มี PO แล้ว 658 ใบ ตรงกัน 91%
+    ช่องว่างเท่านั้นที่เป็น "ไม่ทราบ" (ช่องนี้เป็นช่องบังคับกรอกอยู่แล้ว)"""
+    if not isinstance(order_pur, str) or not order_pur.strip():
+        return UNKNOWN
+    # WEB เป็นได้ทั้ง Trade และ Stock (ตามที่เซลส์แจ้ง) จึงไม่นับ — ถ้ามีแต่ WEB ให้รอดูจาก PO
+    tokens = [t for t in re.split(r"[\s+/,&]+", order_pur.strip().lower()) if t and t != "web"]
+    if not tokens:
+        return UNKNOWN
+    is_stock = lambda t: t == "stock" or re.fullmatch(r"st\d*", t) is not None
+    has_stock = any(is_stock(t) for t in tokens)
+    has_other = any(not is_stock(t) for t in tokens)
+    if has_stock and has_other:
+        return MIXED
+    return STOCK if has_stock else TRADE
 
 
 def purchase_label(po_numbers):
@@ -361,20 +378,49 @@ def checks_of(r, info):
     return out
 
 
+NO_PO_ACCESS_ROLES = ("Sale", "Sale Support", "Sales Support", "")     # เซลส์ไม่เปิดดู PO (มีต้นทุน/ซัพ)
+PO_STATUS_TH = {"Pending Approval": "รออนุมัติ", "Approved": "อนุมัติแล้ว", "Draft": "ร่าง"}
+
+
 class SODetailWindow(CTkToplevel):
-    def __init__(self, master, app_container, so_number):
+    def __init__(self, master, app_container, so_number, on_change=None):
         super().__init__(master)
+        self.app_container = app_container
+        self.so_number = so_number
+        self.on_change = on_change              # เรียกหลังอนุมัติ/ตีกลับ/แก้ PO เพื่อให้หน้าที่เปิดมาโหลดข้อมูลใหม่
         self.title(f"รายละเอียด {so_number}")
         _front(self, master, "760x680")
-        engine = app_container.pg_engine
-        hide_cost = getattr(app_container, "current_user_role", "") == "Sale"     # เซลส์ไม่เห็นผู้ขาย/ต้นทุน
-        body = CTkScrollableFrame(self)
-        body.pack(fill="both", expand=True, padx=10, pady=10)
+        self.body = CTkScrollableFrame(self)
+        self.body.pack(fill="both", expand=True, padx=10, pady=10)
+        CTkButton(self, text="ปิด", width=100, command=self.destroy).pack(pady=(0, 10))
+        self._build()
+
+    def _changed(self):
+        """PO ถูกอนุมัติ/ตีกลับ/แก้ไข → วาดหน้านี้ใหม่ และบอกหน้าที่เปิดมา"""
+        if self.winfo_exists():
+            self._build()
+        if self.on_change:
+            self.on_change()
+
+    def _open_po(self, po_id):
+        from history_windows import PurchaseDetailWindow
+        PurchaseDetailWindow(master=self, app_container=self.app_container, purchase_id=po_id,
+                             on_save_callback=self._changed)
+
+    def _build(self):
+        so_number = self.so_number
+        body = self.body
+        for child in body.winfo_children():
+            child.destroy()
+        engine = self.app_container.pg_engine
+        role = getattr(self.app_container, "current_user_role", "") or ""
+        hide_cost = role == "Sale"                          # เซลส์ไม่เห็นผู้ขาย/ต้นทุน
+        can_open_po = role not in NO_PO_ACCESS_ROLES
         try:
             df = load_rows(engine, [so_number], date.today())
             info_df = load_info(engine, [so_number])
             pos = pd.read_sql_query(
-                f"SELECT po_number, supplier_name, status, total_cost, user_key FROM purchase_orders "
+                f"SELECT id, po_number, supplier_name, status, total_cost, user_key FROM purchase_orders "
                 f"WHERE so_number = %(s)s AND status NOT IN {_DEAD_PO} ORDER BY id", engine, params={"s": so_number})
         except Exception as e:
             import traceback
@@ -425,9 +471,17 @@ class SODetailWindow(CTkToplevel):
         title(f"ใบสั่งซื้อ ({len(pos)})")
         if pos.empty:
             line("ยังไม่มี PO", "#6B7280")
+        elif can_open_po:
+            waiting = int((pos["status"] == "Pending Approval").sum())
+            line("กดที่เลข PO / ST / MT เพื่อเปิดดูรายละเอียด" + (" อนุมัติ หรือตีกลับ" if waiting else ""), "#C2410C")
         for p in pos.itertuples():
-            text = f"{p.po_number} · {p.status}"
+            text = f"{p.po_number} · {PO_STATUS_TH.get(p.status, p.status)}"
             if not hide_cost:
                 text += f" · {clean_text(p.supplier_name) or '-'} · ต้นทุน {float(p.total_cost or 0):,.2f} · {p.user_key or '-'}"
-            line(text)
-        CTkButton(self, text="ปิด", width=100, command=self.destroy).pack(pady=(0, 10))
+            if can_open_po:
+                CTkButton(body, text=text, anchor="w", fg_color="#FFF7ED" if p.status == "Pending Approval" else "transparent",
+                          text_color="#1D4ED8", hover_color="#DBEAFE", border_width=1 if p.status == "Pending Approval" else 0,
+                          border_color="#FDBA74", height=30, font=CTkFont(size=12, underline=True),
+                          command=lambda pid=int(p.id): self._open_po(pid)).pack(fill="x", padx=8, pady=1)
+            else:
+                line(text)

@@ -1484,25 +1484,21 @@ class PurchaseDetailWindow(CTkToplevel):
         if not messagebox.askyesno("ยืนยัน", f"คุณต้องการอนุมัติ PO ID: {self.purchase_id} ใช่หรือไม่?", parent=self):
             return
         
-        conn = self.app_container.get_connection()
+        import po_approval
         try:
-            with conn.cursor() as cursor:
-                # ตัวอย่าง Logic การอนุมัติแบบง่าย
-                cursor.execute(
-                    "UPDATE purchase_orders SET status = 'Approved', approval_status = 'Approved', approver_manager1_key = %s, approval_date_manager1 = %s WHERE id = %s",
-                    (self.app_container.current_user_key, datetime.now(), self.purchase_id)
-                )
-            conn.commit()
-            messagebox.showinfo("สำเร็จ", "อนุมัติ PO เรียบร้อยแล้ว", parent=self)
-            if self.on_save_callback:
-                self.on_save_callback() # Refresh หน้าจอหลัก
-            self.destroy()
+            result, message, _so = po_approval.approve_po(
+                self.app_container, self.purchase_id, self.app_container.current_user_key, self.user_role)
         except Exception as e:
-            if conn: conn.rollback()
             messagebox.showerror("Database Error", f"เกิดข้อผิดพลาด: {e}", parent=self)
-        finally:
-            if conn: self.app_container.release_connection(conn)
-    
+            return
+        if result != po_approval.OK:
+            messagebox.showinfo("อนุมัติไม่ได้", message, parent=self)
+            return
+        messagebox.showinfo("สำเร็จ", message, parent=self)
+        if self.on_save_callback:
+            self.on_save_callback() # Refresh หน้าจอหลัก
+        self.destroy()
+
     def _reject_po(self):
         # Logic การปฏิเสธ (ยกมาจาก purchasing_manager_screen.py)
         dialog = RejectionReasonDialog(self)
@@ -1511,24 +1507,21 @@ class PurchaseDetailWindow(CTkToplevel):
         if reason is None:
             return
 
-        conn = self.app_container.get_connection()
+        import po_approval
         try:
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    "UPDATE purchase_orders SET status = 'Rejected', approval_status = 'Rejected', rejection_reason = %s, last_modified_by = %s WHERE id = %s",
-                    (reason.strip(), self.app_container.current_user_key, self.purchase_id)
-                )
-            conn.commit()
-            messagebox.showinfo("สำเร็จ", "ปฏิเสธ PO เรียบร้อยแล้ว", parent=self)
-            if self.on_save_callback:
-                self.on_save_callback() # Refresh หน้าจอหลัก
-            self.destroy()
+            result, message, _so = po_approval.reject_po(
+                self.app_container, self.purchase_id, self.app_container.current_user_key, reason)
         except Exception as e:
-            if conn: conn.rollback()
             messagebox.showerror("Database Error", f"เกิดข้อผิดพลาด: {e}", parent=self)
-        finally:
-            if conn: self.app_container.release_connection(conn)
-    
+            return
+        if result != po_approval.OK:
+            messagebox.showinfo("ปฏิเสธไม่ได้", message, parent=self)
+            return
+        messagebox.showinfo("สำเร็จ", message, parent=self)
+        if self.on_save_callback:
+            self.on_save_callback() # Refresh หน้าจอหลัก
+        self.destroy()
+
     def _adjust_window_height_to_content(self):
         """ปรับตำแหน่งหน้าต่างให้อยู่ตรงกลาง (ไม่ปรับขนาดอัตโนมัติแล้ว)"""
         # เราจะลบโค้ดคำนวณขนาดที่ซับซ้อนออกทั้งหมด

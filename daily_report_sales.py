@@ -328,7 +328,7 @@ class SalesDailyBoard(CTkFrame):
 
     def _open_detail(self, so_number):
         import so_overview
-        so_overview.SODetailWindow(self, self.app_container, so_number)
+        so_overview.SODetailWindow(self, self.app_container, so_number, on_change=self.load_data)
 
     def _on_sale_menu(self, _v):
         self.sale_pick = None
