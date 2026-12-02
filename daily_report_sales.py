@@ -19,6 +19,8 @@ import pandas as pd
 from customtkinter import (CTkFrame, CTkLabel, CTkButton, CTkFont, CTkOptionMenu)
 
 import commission_cycle as cc
+import pu_wait
+from post_verify_alerts import NON_COMMISSION_SALE_KEYS
 import report_filter as rf
 from canvas_board import BoardCanvas, clean_text
 from daily_report_purchasing import _d_label, _severity, SEV, STALE_DAYS, UNASSIGNED
@@ -221,6 +223,8 @@ class SalesDailyBoard(CTkFrame):
         self.acc_name = "สะสมรอบคอม"
         self.cycle = None
         self.cycles, self.holidays = [], []
+        self.wait_df = pd.DataFrame()                # งานรอจัดซื้อรับงาน + อายุเทียบ SLA (ไม่ตัดงานค้างเก่า)
+        self.rules = dict(pu_wait.DEFAULT_SLA)
         self.chip = "all"
         self.sale_pick = None                      # เซลส์ที่คลิกจาก Scoreboard เพื่อกรองรายการ
 
@@ -237,7 +241,10 @@ class SalesDailyBoard(CTkFrame):
                   border_color="#D1D5DB", hover_color="#F3F4F6", command=self.export_excel).pack(side="right", padx=(6, 14))
         CTkButton(head, text="🔄 ดึงข้อมูล", width=110, fg_color="#1D4ED8", hover_color="#1E40AF",
                   command=self.load_data).pack(side="right", padx=6)
-        CTkButton(head, text="ตาราง SO แบบเต็ม", width=130, fg_color="white", text_color="#111827", border_width=1,
+        CTkButton(head, text="⚙ SLA รอรับงาน", width=120, fg_color="white", text_color="#111827", border_width=1,
+                  border_color="#D1D5DB", hover_color="#F3F4F6",
+                  command=lambda: pu_wait.open_settings(self, self.app_container, on_saved=self.load_data)).pack(side="right", padx=6)
+        CTkButton(head, text="ตาราง SO แบบเต็ม", width=130,fg_color="white", text_color="#111827", border_width=1,
                   border_color="#D1D5DB", hover_color="#F3F4F6", command=self.open_table).pack(side="right", padx=6)
         self.sale_var = tk.StringVar(value=self.locked_sale or "ทั้งหมด")
         self.sale_menu = CTkOptionMenu(head, variable=self.sale_var, values=[self.locked_sale or "ทั้งหมด"], width=150,
@@ -296,6 +303,8 @@ class SalesDailyBoard(CTkFrame):
             else:
                 self.today_df = sold_between(self.pg_engine, d1, d2, self.basis_var.get())   # ยอด "ตามช่วง"
             self.targets = pd.read_sql_query(_SQL_TARGETS, self.pg_engine)
+            self.rules = pu_wait.load_rules(self.pg_engine)
+            self.wait_df = pu_wait.load_wait(self.pg_engine, today, self.holidays, self.rules)
 
             sales = sorted({s for s in self.df["sale_key"].dropna()} | set(self.today_df["sale_key"].dropna()))
             if not self.locked_sale:
@@ -379,6 +388,7 @@ class SalesDailyBoard(CTkFrame):
             self.filter.set_info(self._range_info())
         y = self._draw_summary(M, y, W - 2 * M) + S(10)
         y = self._draw_scoreboard(M, y, W - 2 * M) + S(10)
+        y = self._draw_wait(M, y, W - 2 * M) + S(10)
         y = self._draw_money(M, y, W - 2 * M) + S(10)
         y = self._draw_list(M, y, W - 2 * M)
         bc.set_height(y + M)
@@ -543,6 +553,72 @@ class SalesDailyBoard(CTkFrame):
         self.render()
 
     # ---------- 2) money tracking ----------
+    # ---------- รอจัดซื้อรับงาน: ให้เซลส์เห็นงานที่ค้างและตามจัดซื้อเอง ----------
+    MAX_WAIT_ROWS = 12
+
+    def _wait_scope(self):
+        s = self._active_sale()
+        df = self.wait_df
+        if df.empty:
+            return df
+        df = df[~df["sale_key"].isin(NON_COMMISSION_SALE_KEYS)]      # งานบริษัท (CT / Sale Center) ไม่ใช่งานที่เซลส์ต้องตาม
+        return df if s is None else df[df["sale_key"] == s]
+
+    def _draw_wait(self, x, y, w):
+        bc = self.board
+        S = bc.S
+        df = self._wait_scope()
+        late = df[df["level"] == "red"] if len(df) else df
+        bg = self._card_bg(x, y, w)
+        title = f"รอจัดซื้อรับงาน · {len(df)} ใบ" + (f" · เกิน SLA {len(late)} ใบ" if len(late) else "")
+        cy = self._card_header(x, y, w, title, f"นับจากวันเปิด SO · {pu_wait.rule_text(self.rules)} · เกินแล้วขึ้นแดง ตามจัดซื้อได้เลย")
+        if len(df) == 0:
+            bc.text(x + w / 2, cy + S(4), "ไม่มีงานค้างรอจัดซื้อรับงาน", size=10, fill="#9CA3AF", anchor="n")
+            bottom = cy + S(40)
+            bc.set_rrect(bg, x, y, x + w, bottom, r=S(12))
+            return bottom
+        if self._active_sale() is None:                        # ดูทั้งทีม: สรุปรายเซลส์ (แดง = มีงานเกิน SLA)
+            groups = df.assign(g=df["sale_key"].map(sale_group))
+            bx = x + S(16)
+            for g, part in sorted(groups.groupby("g"), key=lambda kv: -len(kv[1])):
+                n_late = int((part["level"] == "red").sum())
+                label = f"{g}  {len(part)}" + (f" (เกิน {n_late})" if n_late else "")
+                tw = bc.font(9, True).measure(label) + S(22)
+                if bx + tw > x + w - S(16):
+                    bx, cy = x + S(16), cy + S(28)
+                bc.badge(bx, cy, label, "#FEE2E2" if n_late else "#EEF2FF", "#B91C1C" if n_late else "#1E3A8A", size=9, padx=9, pady=3)
+                bx += tw + S(6)
+            cy += S(32)
+        from so_overview import TYPE_STYLE
+        row_h = S(30)
+        for r in df.head(self.MAX_WAIT_ROWS).itertuples():
+            red = r.level == "red"
+            tag = f"wait_{r.so_number}"
+            bc.rect(x + S(10), cy, x + w - S(10), cy + row_h, fill="#FEF2F2" if red else "white", outline="", tags=(tag,))
+            ty = cy + S(7)
+            bc.text(x + S(18), ty, r.so_number, size=10, bold=True, tags=(tag,))
+            style = TYPE_STYLE.get(r.ptype, TYPE_STYLE["ไม่ทราบ"])
+            bc.badge(x + w * 0.17, cy + S(4), r.ptype, style[0], style[1], size=8, padx=6, pady=1, tags=(tag,))
+            bc.text(x + w * 0.27, ty, clean_text(r.customer_name) or "-", size=9, fill="#6B7280", width=w * 0.27, tags=(tag,))
+            bc.text(x + w * 0.56, ty, r.sale_key or "-", size=9, fill="#374151", tags=(tag,))
+            bc.text(x + w * 0.70, ty, f"{r.goods:,.0f}", size=10, bold=True, anchor="ne", tags=(tag,))
+            due = "-" if pd.isna(r.delivery) else f"ส่ง {r.delivery.day:02d}/{r.delivery.month:02d}"
+            bc.text(x + w * 0.73, ty, due, size=9, fill="#6B7280", tags=(tag,))
+            if red:
+                bc.text(x + w - S(76), ty, f"เกิน SLA {int(r.over)} วัน", size=9, bold=True, fill="#B91C1C", anchor="ne", tags=(tag,))
+            sev = SEV["red" if red else r.level]
+            bc.badge(x + w - S(18), cy + S(4), r.label, sev[1], sev[2], size=9, anchor="ne", padx=8, pady=2, tags=(tag,))
+            bc.line(x + S(10), cy + row_h, x + w - S(10), cy + row_h)
+            bc.tag_click(tag, lambda so=r.so_number: self._open_detail(so))
+            cy += row_h
+        if len(df) > self.MAX_WAIT_ROWS:
+            bc.text(x + w / 2, cy + S(8), f"และอีก {len(df) - self.MAX_WAIT_ROWS} ใบ (เกิน SLA แสดงก่อน) · ดูครบในตาราง SO แบบเต็ม",
+                    size=9, fill="#6B7280", anchor="n")
+            cy += S(28)
+        bottom = cy + S(10)
+        bc.set_rrect(bg, x, y, x + w, bottom, r=S(12))
+        return bottom
+
     def _draw_money(self, x, y, w):
         bc = self.board
         S = bc.S

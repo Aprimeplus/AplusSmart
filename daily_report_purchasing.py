@@ -17,6 +17,7 @@ import traceback
 import pandas as pd
 from customtkinter import (CTkFrame, CTkLabel, CTkButton, CTkFont, CTkOptionMenu)
 
+import pu_wait
 import report_filter as rf
 from canvas_board import BoardCanvas, clean_text
 
@@ -94,7 +95,8 @@ def load_board(engine, rep):
     raw["pct"] = raw.apply(lambda r: (r["total_payment_amount"] / r["required"]) if r["required"] > 0.5 else None, axis=1)
 
     is_open = raw["col"].isin(["wait", "work", "mp"])
-    stale = is_open & (raw["n"] < -STALE_DAYS)
+    # งานรอรับเกินกำหนดนานต้องเห็นเสมอ (ค้างนานยิ่งแดง) ไม่ซ่อนตามวันส่งเหมือนงานอื่น — ให้ตรงกับการ์ดรอจัดซื้อรับงานของฝ่ายขาย
+    stale = is_open & (raw["n"] < -STALE_DAYS) & (raw["col"] != "wait")
     keep = (~stale) & ((raw["col"] != "done") | (raw["n"] >= 0))   # เปิด PO แล้ว: โชว์เฉพาะที่ยังไม่ผ่านวันส่ง
     df = raw[keep].reset_index(drop=True)
     return df, int(stale.sum())
@@ -108,6 +110,7 @@ class PurchasingDailyBoard(CTkFrame):
         self.df = pd.DataFrame()
         self._stale_hidden = 0
         self._pu_staff_total = 0
+        self.rules = dict(pu_wait.DEFAULT_SLA)           # SLA ช่องรอรับงาน (load_data อ่านจากตารางทับ)
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
@@ -123,7 +126,10 @@ class PurchasingDailyBoard(CTkFrame):
                   command=self.export_excel).pack(side="right", padx=(6, 14))
         CTkButton(head, text="🔄 ดึงข้อมูล", width=110, fg_color="#1D4ED8", hover_color="#1E40AF",
                   command=self.load_data).pack(side="right", padx=6)
-        self.pu_var = tk.StringVar(value="ทั้งหมด")
+        CTkButton(head, text="⚙ SLA รอรับงาน", width=120, fg_color="white", text_color="#111827", border_width=1,
+                  border_color="#D1D5DB", hover_color="#F3F4F6",
+                  command=lambda: pu_wait.open_settings(self, self.app_container, on_saved=self.load_data)).pack(side="right", padx=6)
+        self.pu_var= tk.StringVar(value="ทั้งหมด")
         self.pu_menu = CTkOptionMenu(head, variable=self.pu_var, values=["ทั้งหมด"], width=170,
                                      command=lambda _v: self.render())
         self.pu_menu.pack(side="right", padx=6)
@@ -183,6 +189,12 @@ class PurchasingDailyBoard(CTkFrame):
             self.df["ptype"] = self.df["so_number"].map(info["ptype"].to_dict()).fillna(so_overview.UNKNOWN)
             for col in ("bill_date", "first_po"):
                 self.df[col] = self.df["so_number"].map(info[col].to_dict())
+            # อายุงานรอรับ (วันทำงานจากวันเปิด SO) เทียบ SLA — เฉพาะการ์ดในช่อง "รอจัดซื้อรับงาน"
+            self.rules = pu_wait.load_rules(self.pg_engine)
+            sla = pu_wait.enrich(self.df, self.rules, pu_wait.load_holidays(self.pg_engine), self._report_date())
+            is_wait = self.df["col"] == "wait"
+            for col in ("age", "sla", "over", "level", "label"):
+                self.df[col] = sla[col].where(is_wait, None)
 
             pus = sorted({p for p in self.df["pu"].dropna()})
             cur = self.pu_var.get()
@@ -251,8 +263,12 @@ class PurchasingDailyBoard(CTkFrame):
         stats = []
         for key, title, color in COLS:
             p = part(key)
-            stats.append((("รอรับงาน" if key == "wait" else title), len(p),
-                          _fmt_money_short(p["sales_service_amount"].sum() if len(p) else 0), color, False))
+            sub, alert = _fmt_money_short(p["sales_service_amount"].sum() if len(p) else 0), False
+            if key == "wait" and len(p) and "level" in p.columns:
+                late = int((p["level"] == "red").sum())
+                if late:
+                    sub, alert = f"{sub} · เกิน SLA {late} ใบ", True
+            stats.append((("รอรับงาน" if key == "wait" else title), len(p), sub, color, alert))
         if df.empty:
             today_no_po = overdue = df
         else:
@@ -290,7 +306,8 @@ class PurchasingDailyBoard(CTkFrame):
         bc.set_height(max(bottoms) + M)
 
         rep = self._report_date()
-        txt = f"รายงาน ณ {rep.day:02d}/{rep.month:02d}/{rep.year + 543} · งานทั้งหมด {len(df)} ใบ"
+        txt = (f"รายงาน ณ {rep.day:02d}/{rep.month:02d}/{rep.year + 543} · งานทั้งหมด {len(df)} ใบ"
+               f" · SLA รอรับงาน {pu_wait.rule_text(self.rules)} (วันทำงานจากวันเปิด SO)")
         if self._stale_hidden:
             txt += (f"  |  ไม่แสดงงานเปิดที่เลยกำหนดเกิน {STALE_DAYS} วัน {self._stale_hidden} รายการ "
                     f"(ดูได้ที่แท็บ 'รายงานเดิม')")
@@ -329,7 +346,8 @@ class PurchasingDailyBoard(CTkFrame):
     def _draw_job_card(self, x, y, w, r):
         bc = self.board
         S = bc.S
-        sev = SEV[_severity(int(r.n))]
+        is_wait = r.col == "wait" and isinstance(r.level, str)      # ช่องรอรับงาน: ป้ายเป็นอายุงานเทียบ SLA ไม่ใช่ D-x วันส่ง
+        sev = SEV[r.level if is_wait else _severity(int(r.n))]
         tag = f"job_{r.so_number}"
         card = bc.rrect(x, y, x + w, y + 10, r=S(8), fill="white", outline="#E5E7EB", tags=(tag,))
         bar_w = S(5)
@@ -341,17 +359,20 @@ class PurchasingDailyBoard(CTkFrame):
         from so_overview import TYPE_STYLE
         style = TYPE_STYLE.get(r.ptype, TYPE_STYLE["ไม่ทราบ"])
         bc.badge(bb[2] + S(6), cy - S(1), r.ptype, style[0], style[1], size=8, padx=6, pady=1)
-        bc.badge(right, cy - S(2), _d_label(int(r.n)), sev[1], sev[2], size=9, anchor="ne", padx=7, pady=2)
+        bc.badge(right, cy - S(2), r.label if is_wait else _d_label(int(r.n)), sev[1], sev[2], size=9, anchor="ne", padx=7, pady=2)
         cy = bb[3] + S(2)
         _, bb = bc.text(tx, cy, clean_text(r.customer_name) or "-", size=9, fill="#6B7280", width=right - tx)
         cy = bb[3] + S(3)
-        bc.text(tx, cy, f"ส่ง {r.delivery.day:02d}/{r.delivery.month:02d} · {r.sale_key or '-'}", size=9, fill="#374151")
+        due = f"ส่ง {r.delivery.day:02d}/{r.delivery.month:02d}" + (f" ({_d_label(int(r.n))})" if is_wait else "")
+        bc.text(tx, cy, f"{due} · {r.sale_key or '-'}", size=9, fill="#374151")
         _, bb = bc.text(right, cy, f"{r.sales_service_amount:,.0f}", size=10, bold=True, anchor="ne")
         cy = bb[3] + S(2)
         has_pu = isinstance(r.pu, str) and bool(r.pu)
         bc.text(tx, cy, f"PU: {r.pu if has_pu else UNASSIGNED}", size=9, bold=not has_pu,
                 fill="#111827" if has_pu else "#B91C1C")
-        if r.hint:
+        if is_wait and r.over > 0:
+            bc.text(right, cy, f"เกิน SLA {int(r.over)} วัน (SLA {int(r.sla)})", size=9, bold=True, fill="#B91C1C", anchor="ne")
+        elif r.hint:
             bc.text(right, cy, r.hint, size=9, fill="#6B7280", anchor="ne")
         h = cy + bc.font(9).metrics("linespace") + S(8) - y
         bc.set_rrect(card, x, y, x + w, y + h, r=S(8))
@@ -406,7 +427,9 @@ class PurchasingDailyBoard(CTkFrame):
             "ลูกค้า": df["customer_name"],
             "เซลส์": df["sale_key"], "ผู้รับงาน (PU)": df["pu"].fillna(UNASSIGNED),
             "วันส่ง": df["delivery"].apply(lambda d: f"{d.day:02d}/{d.month:02d}/{d.year + 543}"),
-            "D-x": df["n"].apply(lambda n: _d_label(int(n))), "ยอดขาย (ก่อน VAT)": df["sales_service_amount"],
+            "D-x": df["n"].apply(lambda n: _d_label(int(n))),
+            "อายุงานรอรับ (วันทำงานจากวันเปิด SO)": df["label"].fillna(""),
+            "ยอดขาย (ก่อน VAT)": df["sales_service_amount"],
             "ชำระแล้ว": df["total_payment_amount"], "หมายเหตุ": df["hint"],
         })
         rep = self._report_date()
