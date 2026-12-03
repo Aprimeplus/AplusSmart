@@ -25,13 +25,26 @@ _DEAD_PO = "('Cancelled', 'Cancelled by PU', 'Rejected', 'Rejected by SM')"
 
 
 # ----------------------------------------------------------------------------- ฟังก์ชันล้วน (มีเทสต์)
-def product_type(lot_type=None, warehouses=(), order_pur=None, is_project=False):
-    """ประเภทงานของ SO 1 ใบ — ลำดับ: MTO > โครงการ > ประเภทที่กรอกใน Lot > รหัสคลังใน PO > Order Pur"""
-    lot_type = lot_type if isinstance(lot_type, str) else ""
-    if "สั่งผลิต" in lot_type and "ผสม" not in lot_type:
+def type_from_choice(value):
+    """ค่าที่เซลส์เลือกในช่อง 'ประเภทสินค้า' → ประเภทงาน (ไม่ได้เลือก = None)"""
+    value = value if isinstance(value, str) else ""
+    for word, kind in (("ผสม", MIXED), ("สั่งผลิต", MTO), ("สต็อ", STOCK), ("เทรด", TRADE)):
+        if word in value:
+            return kind
+    return None
+
+
+def product_type(lot_type=None, warehouses=(), order_pur=None, is_project=False, so_type=None):
+    """ประเภทงานของ SO 1 ใบ — ลำดับ: MTO > โครงการ > ประเภทที่เซลส์เลือกใน SO > รหัสคลังใน PO > Order Pur
+    (SO เก่าที่ยังไม่ได้เลือกประเภท จะดูจาก PO / Order Pur เหมือนเดิม)"""
+    chosen = type_from_choice(so_type)
+    if chosen == MTO or type_from_choice(lot_type) == MTO:
+        # lot แบบ "ผสม (…+สั่งผลิต)" ให้ผลเป็นผสม ไม่ใช่ MTO (type_from_choice ตรวจคำว่าผสมก่อน)
         return MTO
     if is_project:
         return PROJECT
+    if chosen:
+        return chosen
     parts = set()
     for w in warehouses or ():
         digits = re.sub(r"\D", "", str(w or ""))[-2:]
@@ -105,7 +118,7 @@ def load_info(engine, so_numbers):
         return pd.DataFrame(columns=cols)
     sos = list({str(s) for s in so_numbers})
     base = pd.read_sql_query(
-        "SELECT DISTINCT ON (c.so_number) c.so_number, c.bill_date::date AS bill_date, c.delivery_type, c.order_pur "
+        "SELECT DISTINCT ON (c.so_number) c.so_number, c.bill_date::date AS bill_date, c.delivery_type, c.order_pur, c.so_product_type "
         "FROM commissions c WHERE c.is_active = 1 AND c.so_number = ANY(%(s)s) ORDER BY c.so_number, c.id DESC",
         engine, params={"s": sos})
     lots = pd.read_sql_query("SELECT so_number, product_type FROM project_lots WHERE so_number = ANY(%(s)s)",
@@ -125,7 +138,7 @@ def load_info(engine, so_numbers):
     for r in base.itertuples():
         so = r.so_number
         rows.append((so, r.bill_date, r.delivery_type,
-                     product_type(lot_map.get(so), wh_map.get(so), r.order_pur, so in lot_map),
+                     product_type(lot_map.get(so), wh_map.get(so), r.order_pur, so in lot_map, r.so_product_type),
                      po_map.get(so, []), first_po.get(so), so in lot_map))
     return pd.DataFrame(rows, columns=["so_number"] + cols).set_index("so_number")
 

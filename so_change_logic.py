@@ -108,7 +108,7 @@ FIELD_LABELS = {
     'delivery_date': 'วันที่จัดส่ง', 'delivery_type': 'รูปแบบจัดส่ง', 'pickup_location': 'จุดรับสินค้า',
     'vehicle_type': 'ประเภทรถ', 'delivery_map': 'แผนที่จัดส่ง', 'onsite_contact_name': 'ผู้ติดต่อหน้างาน',
     'onsite_contact_phone': 'เบอร์ผู้ติดต่อ', 'special_request': 'คำขอพิเศษ', 'unloading_status': 'การลงสินค้า',
-    'order_pur': 'ประเภทสั่งซื้อ', 'date_to_warehouse': 'วันที่เข้าคลัง', 'date_to_customer': 'วันที่ส่งลูกค้า',
+    'order_pur': 'ประเภทสั่งซื้อ', 'so_product_type': 'ประเภท SO', 'requested_date': 'วันที่ลูกค้าต้องการ', 'requested_time': 'เวลาที่ลูกค้าต้องการ', 'requested_flex_days': 'เลื่อนได้ (วัน)', 'date_to_warehouse': 'วันที่เข้าคลัง', 'date_to_customer': 'วันที่ส่งลูกค้า',
     'subject': 'หัวข้อ',
 }
 

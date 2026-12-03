@@ -1943,21 +1943,7 @@ class CommissionApp(CTkFrame):
 
         # ตรวจสอบวันที่จัดส่งเกิน cutoff — บังคับให้เปลี่ยนรอบคอมก่อนบันทึก
         if self._is_delivery_date_over_cutoff():
-            day_str = self.delivery_date_selector.day_var.get()
-            month_str = self.delivery_date_selector.month_var.get()
-            thai_month_map = {"ม.ค.": 1, "ก.พ.": 2, "มี.ค.": 3, "เม.ย.": 4,
-                              "พ.ค.": 5, "มิ.ย.": 6, "ก.ค.": 7, "ส.ค.": 8,
-                              "ก.ย.": 9, "ต.ค.": 10, "พ.ย.": 11, "ธ.ค.": 12}
-            month_num = thai_month_map.get(month_str, 0)
-            cutoff = 21 if month_num in (2, 12) else 25
-            next_month = month_num + 1 if month_num < 12 else 1
-            next_month_thai = self.thai_months[next_month - 1]
-            messagebox.showwarning(
-                "⚠️ วันที่จัดส่งเกินวันตัดรอบ",
-                f"วันที่จัดส่ง ({day_str} {month_str}) เกินวันตัดรอบที่ {cutoff} ของเดือนนี้\n\n"
-                f"กรุณาเปลี่ยน 'รอบเดือนคอม' เป็น {next_month_thai} ก่อนบันทึก",
-                parent=self
-            )
+            messagebox.showwarning("⚠️ วันส่งเกินวันตัดรอบ", self._cutoff_message(), parent=self)
             return
 
         if self.editing_record_id:
@@ -2095,14 +2081,14 @@ class CommissionApp(CTkFrame):
         CTkRadioButton(radio_frame, text="CASH", variable=radio_var, value="NO VAT").pack(side="left", padx=5)
 
     def _populate_all_forms(self):
+        # จัดให้ 2 คอลัมน์สูงใกล้กัน — ซ้าย: ข้อมูล SO และการจัดส่ง
+        # ขวา: เรื่องเงินเรียงต่อกัน ยอดขาย → ค่าธรรมเนียม → โอนชำระ → สรุปยอด → เงินสด → ปุ่มบันทึก
         self._populate_sales_details_form(self.left_frame)
-        self._populate_sales_services_frame(self.left_frame)
-        self._populate_shipping_frame(self.left_frame)
-        self._populate_fees_frame(self.left_frame)
+        self._populate_delivery_frame(self.left_frame)
+        self._populate_other_expenses_frame(self.left_frame)
 
-        self._populate_additional_details_frame(self.left_frame)
-
-        self._populate_other_expenses_frame(self.right_frame)
+        self._populate_sales_services_frame(self.right_frame)
+        self._populate_fees_frame(self.right_frame)
         self._populate_payment_frame(self.right_frame)
         self._populate_so_summary_frame(self.right_frame)
         self._populate_cash_verification_frame(self.right_frame)
@@ -2139,7 +2125,11 @@ class CommissionApp(CTkFrame):
         self.is_project_lot_var = tk.BooleanVar(value=False)
         self.project_select_var = tk.StringVar(value="")
         self.lot_name_var = tk.StringVar(value="")
-        self.lot_product_type_var = tk.StringVar(value="")
+        self.lot_product_type_var = tk.StringVar(value="- ไม่ระบุ -")
+        self.requested_time_var = tk.StringVar(value="")
+        self._loaded_delivery = None   # (A, delivery_date, date_to_customer) ของ SO ที่โหลดมาแก้
+        self.requested_flex_var = tk.StringVar(value=self.FLEX_EXACT)
+        self.requested_flex_days_var = tk.StringVar(value="")
         self.lot_manual_deposit_var = tk.StringVar(value="")
         self._project_code_to_id = {}
         self._project_next_lot_number = {}
@@ -2329,7 +2319,6 @@ class CommissionApp(CTkFrame):
         set_radio_button(self.other_service_fee_vat_option, data.get('other_service_fee_vat_option'))
         set_entry_value(self.shipping_cost_entry, data.get('shipping_cost'))
         set_radio_button(self.shipping_vat_option_var, data.get('shipping_vat_option'))
-        set_date_selector(self.delivery_date_selector, data.get('delivery_date'))
         set_entry_value(self.credit_card_fee_entry, data.get('credit_card_fee'))
         set_radio_button(self.credit_card_fee_vat_option_var, data.get('credit_card_fee_vat_option'))
         set_entry_value(self.transfer_fee_entry, data.get('transfer_fee'))
@@ -2367,7 +2356,6 @@ class CommissionApp(CTkFrame):
         set_entry_value(self.pickup_location_entry, data.get('pickup_location'))
         set_entry_value(self.relocation_cost_entry, data.get('relocation_cost'))
         set_date_selector(self.date_to_wh_selector, data.get('date_to_warehouse'))
-        set_date_selector(self.date_to_customer_selector, data.get('date_to_customer'))
         set_entry_value(self.pickup_rego_entry, data.get('pickup_registration'))
 
         self.payment1_method_var.set(data.get('payment1_method', 'ไม่เลือก'))
@@ -2378,6 +2366,24 @@ class CommissionApp(CTkFrame):
         set_entry_value(self.onsite_contact_phone_entry, data.get('onsite_contact_phone'))
         self.vehicle_type_var.set(data.get('vehicle_type') or '-')
         self.order_pur_var.set(data.get('order_pur') or '')
+        def day_text(value):
+            return None if value is None or pd.isna(value) or not str(value).strip() else str(value)[:10]
+        old_delivery, old_customer = day_text(data.get('delivery_date')), day_text(data.get('date_to_customer'))
+        requested = day_text(data.get('requested_date')) or old_customer or old_delivery
+        set_date_selector(self.requested_date_selector, requested)
+        self._loaded_delivery = (requested, old_delivery, old_customer) if requested else None
+        self._check_delivery_date_cutoff()
+        req_time = data.get('requested_time')
+        self.requested_time_var.set(req_time if isinstance(req_time, str) else "")
+        self._format_time_entry()
+        flex = data.get('requested_flex_days')
+        flex = int(flex) if flex is not None and pd.notna(flex) else 0
+        self.requested_flex_var.set(self.FLEX_DAYS if flex > 0 else self.FLEX_EXACT)
+        self._toggle_flex_days()
+        if flex > 0:
+            self.requested_flex_days_var.set(str(flex))
+        so_type = data.get('so_product_type')
+        self.lot_product_type_var.set(so_type if isinstance(so_type, str) and so_type else "- ไม่ระบุ -")
         self.special_request_var.set(data.get('special_request') or '-')          # 🟢 เพิ่มบรรทัดนี้
         self.unloading_status_var.set(data.get('unloading_status', 'ไม่รวมลง'))   # 🟢 เพิ่มบรรทัดนี้
 
@@ -2458,6 +2464,18 @@ class CommissionApp(CTkFrame):
         
         self.credit_term_var.set(credit_term)
 
+    SO_TYPE_CHOICES = (("STOCK", "สินค้าสต็อค"), ("TRADE", "สินค้าเทรด"), ("MTO", "สินค้าสั่งผลิต"),
+                       ("ผสม", "ผสม (เทรด+สต็อค+สั่งผลิต)"))
+
+    def _paint_so_type_buttons(self):
+        """ไฮไลต์ปุ่มประเภท SO ที่เลือกอยู่ (ไม่ได้เลือก = ขาวทุกปุ่ม)"""
+        chosen = self.lot_product_type_var.get()
+        for value, button in self.so_type_buttons.items():
+            on = value == chosen
+            button.configure(fg_color="#2F6FC8" if on else "#FFFFFF", text_color="#FFFFFF" if on else "#1F2937",
+                             border_color="#2F6FC8" if on else "#CBD5E1",
+                             hover_color="#2860AD" if on else "#EFF6FF")
+
     def _populate_sales_details_form(self, parent):
         
         frame = self._create_section_frame(parent, "รายละเอียดการขาย")
@@ -2537,31 +2555,38 @@ class CommissionApp(CTkFrame):
         self.project_lot_checkbox = CTkCheckBox(
             credit_so_frame, text="เป็นงานโครงการ (Lot)  — ติ๊กถ้า SO นี้เป็นงวดหนึ่งของโครงการแบ่งส่ง",
             variable=self.is_project_lot_var, command=self._on_project_lot_toggle)
-        self.project_lot_checkbox.grid(row=1, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        self.project_lot_checkbox.grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
 
         CTkLabel(credit_so_frame, text="โครงการ:", font=CTkFont(size=14)).grid(
-            row=2, column=0, padx=(0, 10), pady=(4, 0), sticky="w")
+            row=3, column=0, padx=(0, 10), pady=(4, 0), sticky="w")
         self.project_select_menu = CTkOptionMenu(
             credit_so_frame, variable=self.project_select_var, values=["— ยังไม่มีโครงการ —"],
             command=self._on_project_selected, **self.dropdown_style, state="disabled")
-        self.project_select_menu.grid(row=2, column=1, sticky="ew", pady=(4, 0))
+        self.project_select_menu.grid(row=3, column=1, sticky="ew", pady=(4, 0))
 
         CTkLabel(credit_so_frame, text="ชื่อ Lot:", font=CTkFont(size=14)).grid(
-            row=2, column=2, padx=(20, 10), pady=(4, 0), sticky="w")
+            row=3, column=2, padx=(20, 10), pady=(4, 0), sticky="w")
         self.lot_name_entry = CTkEntry(
             credit_so_frame, textvariable=self.lot_name_var,
             placeholder_text="เช่น งวดที่ 1 — วางฐานราก (ไม่กรอกก็ได้)", state="disabled")
-        self.lot_name_entry.grid(row=2, column=3, sticky="ew", pady=(4, 0))
+        self.lot_name_entry.grid(row=3, column=3, sticky="ew", pady=(4, 0))
 
-        # ประเภทสินค้าของ Lot — บังคับใส่เมื่อเป็นงานโครงการ (เก็บไว้เป็นข้อมูลอ้างอิง ไม่มีผลต่อการ
-        # คำนวณมัดจำ/คอมมิชชั่นใดๆ แต่บังคับกรอกเพื่อให้รายงานแยกประเภทสินค้าได้ครบถ้วน)
-        CTkLabel(credit_so_frame, text="ประเภทสินค้า: *", font=CTkFont(size=14)).grid(
-            row=3, column=0, padx=(0, 10), pady=(4, 0), sticky="w")
-        self.lot_product_type_menu = CTkOptionMenu(
-            credit_so_frame, variable=self.lot_product_type_var,
-            values=["- ไม่ระบุ -", "สินค้าสต็อค", "สินค้าเทรด", "สินค้าสั่งผลิต", "ผสม (เทรด+สต็อค+สั่งผลิต)"],
-            **self.dropdown_style, state="disabled")
-        self.lot_product_type_menu.grid(row=3, column=1, sticky="ew", pady=(4, 0))
+        # ประเภทสินค้า — บังคับเลือกทุก SO (ใช้แยกประเภทงาน/SLA รอจัดซื้อ ไม่มีผลต่อการคำนวณมัดจำ/คอมมิชชั่น)
+        # งานโครงการใช้ค่าเดียวกันนี้บันทึกลง Lot ด้วย
+        # ปุ่มเลือก 4 แบบตามที่ PM ออกแบบ — ค่าที่บันทึกยังเป็นข้อความชุดเดียวกับ project_lots.product_type
+        CTkLabel(credit_so_frame, text="ประเภท SO: *", font=CTkFont(size=14)).grid(
+            row=1, column=0, padx=(0, 10), pady=(8, 0), sticky="w")
+        type_frame = CTkFrame(credit_so_frame, fg_color="transparent")
+        type_frame.grid(row=1, column=1, columnspan=3, sticky="w", pady=(8, 0))
+        self.so_type_buttons = {}
+        for text, value in self.SO_TYPE_CHOICES:
+            button = CTkButton(type_frame, text=text, width=90, height=34, corner_radius=6, border_width=1,
+                               font=CTkFont(size=13, weight="bold"),
+                               command=lambda v=value: self.lot_product_type_var.set(v))
+            button.pack(side="left", padx=(0, 8))
+            self.so_type_buttons[value] = button
+        self.lot_product_type_var.trace_add("write", lambda *_: self._paint_so_type_buttons())
+        self._paint_so_type_buttons()
 
         self.project_lot_hint_label = CTkLabel(
             credit_so_frame, text="", font=CTkFont(size=12), text_color="#059669")
@@ -2575,6 +2600,174 @@ class CommissionApp(CTkFrame):
         self._toggle_customer_fields()
 
         self._toggle_customer_fields()
+
+    FLEX_EXACT, FLEX_DAYS = "ต้องตรงวัน", "เลื่อนได้"
+
+    def _add_sub_header(self, frame, text, row):
+        """หัวข้อย่อยในกล่องการจัดส่ง: เส้นคั่น + ชื่อหัวข้อ"""
+        holder = CTkFrame(frame, fg_color="transparent")
+        holder.grid(row=row, column=0, columnspan=3, padx=15, pady=(10, 2), sticky="ew")
+        CTkFrame(holder, height=2, fg_color="#CBD5E1").pack(fill="x", pady=(0, 6))
+        CTkLabel(holder, text=text, font=CTkFont(size=15, weight="bold"),
+                 text_color=self.theme["header"]).pack(anchor="w")
+
+    def _populate_delivery_frame(self, parent):
+        """ทุกอย่างเรื่องส่งของอยู่กล่องเดียว: กำหนดวันส่ง (A) / วิธีจัดส่ง / หน้างาน / ค่าขนส่ง"""
+        frame = self._create_section_frame(parent, "🚚 การจัดส่ง")
+        frame.pack(fill="x", pady=(0, 10))
+        frame.grid_columnconfigure(1, weight=1)
+
+        self._add_sub_header(frame, "กำหนดวันส่ง — วันที่ลูกค้าต้องการ", 1)
+        self.requested_date_selector = DateSelector(frame, dropdown_style=self.dropdown_style, allow_empty=True)
+        this_year = datetime.now().year + 543   # วันที่ลูกค้าต้องการเป็นวันข้างหน้า ไม่มีปีย้อนหลัง
+        self.requested_date_selector.year_menu.configure(
+            values=[DateSelector.EMPTY] + [str(y) for y in range(this_year, this_year + 3)])
+        self._add_form_row(frame, "วันที่ต้องการ: *", self.requested_date_selector, 2)
+
+        time_row = CTkFrame(frame, fg_color="transparent")
+        self.requested_time_entry = CTkEntry(time_row, textvariable=self.requested_time_var, width=80, justify="center")
+        self.requested_time_entry.pack(side="left")
+        self.requested_time_entry.bind("<KeyRelease>", self._filter_time_keys)
+        self.requested_time_entry.bind("<FocusOut>", self._format_time_entry)
+        self.requested_time_entry.bind("<Return>", self._format_time_entry)
+        CTkLabel(time_row, text="น.  (ไม่บังคับ) เช่น 7 = 07:00, 1330 = 13:30", font=CTkFont(size=12),
+                 text_color="gray45").pack(side="left", padx=8)
+        self._add_form_row(frame, "เวลา:", time_row, 3)
+
+        flex_row = CTkFrame(frame, fg_color="transparent")
+        CTkOptionMenu(flex_row, variable=self.requested_flex_var, values=[self.FLEX_EXACT, self.FLEX_DAYS], width=140,
+                      command=lambda _v: self._toggle_flex_days(), **self.dropdown_style).pack(side="left")
+        CTkLabel(flex_row, text="ไม่เกิน", font=CTkFont(size=14)).pack(side="left", padx=(12, 6))
+        self.requested_flex_days_entry = CTkEntry(flex_row, textvariable=self.requested_flex_days_var, width=60)
+        self.requested_flex_days_entry.pack(side="left")
+        CTkLabel(flex_row, text="วัน", font=CTkFont(size=14)).pack(side="left", padx=6)
+        self._add_form_row(frame, "ความยืดหยุ่น:", flex_row, 4)
+        self._toggle_flex_days()
+
+        self._delivery_cutoff_label = CTkLabel(frame, text="", font=CTkFont(size=12, weight="bold"),
+                                               text_color="#DC2626", wraplength=380, justify="left")
+        self._delivery_cutoff_label.grid(row=5, column=1, columnspan=2, padx=(10, 15), pady=(0, 6), sticky="w")
+        self._delivery_cutoff_label.grid_remove()
+        for var in (self.requested_date_selector.day_var, self.requested_date_selector.month_var,
+                    self.requested_date_selector.year_var):
+            var.trace_add("write", lambda *_: self._check_delivery_date_cutoff())
+
+        self._add_sub_header(frame, "วิธีจัดส่ง", 6)
+        delivery_options = [
+            "ซัพพลายเออร์จัดส่ง", "Aplus Logistic ส่งหน้างาน", "ลูกค้ารับเองที่ซัพ",
+            "ลูกค้ารับเองที่คลัง 132", "ย้ายเข้าคลัง Aplus Logistic รอลูกค้ารับที่คลัง",
+            "ย้ายเข้าคลัง Aplus Logistic รอ Aplus Logistic จัดส่ง",
+            "ย้ายเข้าคลัง Lalamove รอลูกค้ารับที่คลัง 132", "ส่ง Lalamove ให้ลูกค้าหน้างาน",
+            "Aplus Logistic+ฝากส่งขนส่ง", "Lalamove +ฝากส่งขนส่ง"
+        ]
+        self.delivery_type_menu = CTkOptionMenu(frame, variable=self.delivery_type_var, values=delivery_options, command=self._on_delivery_type_change, **self.dropdown_style)
+        self._add_form_row(frame, "การจัดส่ง:", self.delivery_type_menu, 7)
+
+        self.pickup_location_entry = CTkEntry(frame, placeholder_text="ใส่ อำเภอ, จังหวัด หรือ Google map link")
+        self._add_form_row(frame, "Location เข้ารับ:", self.pickup_location_entry, 8)
+
+        # --- Widget ที่เหลือ ถูกเลื่อนลำดับแถวลงมา ---
+        self.date_to_wh_label = CTkLabel(frame, text="วันที่ย้ายเข้าคลัง:", font=CTkFont(size=14))
+        self.date_to_wh_label.grid(row=9, column=0, padx=15, pady=4, sticky="w")
+        self.date_to_wh_selector = DateSelector(frame, dropdown_style=self.dropdown_style, allow_empty=True)
+        self.date_to_wh_selector.grid(row=9, column=1, columnspan=2, padx=(10, 15), pady=4, sticky="ew")
+
+        self.pickup_rego_entry = CTkEntry(frame)
+        self._add_form_row(frame, "ทะเบียนเข้ารับ:", self.pickup_rego_entry, 10)
+
+        # 4. ประเภทรถ (Dropdown)
+        vehicle_options = [
+            "-", "กระบะ", "6 ล้อธรรมดา", "6 ล้อเฮียบ", "10 ล้อธรรมดา", "10 ล้อเฮียบ", 
+            "รถเทรลเลอร์", "รถเทรลเลอร์-เฮียบ", "lala มอไซ", "lala เก๋ง", 
+            "lala กระบะ", "lala กระบะตู้ทึบ","ลูกค้ารับเอง", "ฝากส่งขนส่งเอกชน-ชำระต้นทาง", "ฝากส่งขนส่งเอกชน-เก็บปลายทาง"
+        ]
+        self.vehicle_type_menu = CTkOptionMenu(frame, variable=self.vehicle_type_var, values=vehicle_options, **self.dropdown_style)
+        
+        # 🟢 [แก้ไขตรงนี้] เติม * เพื่อให้เซลส์รู้ว่าต้องเลือก
+        self._add_form_row(frame, "ประเภทรถ: *", self.vehicle_type_menu, 11)
+        # 🟢 [เพิ่มใหม่] 5. เงื่อนไขการลงสินค้า (Radio Button เลือกได้อย่างเดียว)
+        unloading_frame = CTkFrame(frame, fg_color="transparent")
+        unloading_frame.grid(row=12, column=1, padx=15, pady=4, sticky="w")
+        CTkRadioButton(unloading_frame, text="รวมลง", variable=self.unloading_status_var, value="รวมลง").pack(side="left", padx=(0, 15))
+        CTkRadioButton(unloading_frame, text="ไม่รวมลง", variable=self.unloading_status_var, value="ไม่รวมลง").pack(side="left")
+        self._add_form_row(frame, "เงื่อนไขลงสินค้า:", unloading_frame, 12)
+
+        self._add_sub_header(frame, "หน้างาน", 13)
+        # 1. แผนที่จัดส่ง
+        self.delivery_map_entry = CTkEntry(frame, textvariable=self.delivery_map_var)
+        self._add_form_row(frame, "แผนที่จัดส่ง:", self.delivery_map_entry, 14)
+        CTkLabel(frame, text="* หากมี - (ระบุ Google Map หรือ อำเภอ จังหวัด)", font=CTkFont(size=11, slant="italic"), text_color="gray50").grid(row=15, column=1, sticky="w", padx=15, pady=(0, 5))
+
+        # 2. ชื่อผู้ติดต่อหน้างาน
+        self.onsite_contact_name_entry = CTkEntry(frame, textvariable=self.onsite_contact_name_var)
+        self._add_form_row(frame, "ชื่อผู้ติดต่อหน้างาน:", self.onsite_contact_name_entry, 16)
+
+        # 3. เบอร์ติดต่อหน้างาน
+        self.onsite_contact_phone_entry = CTkEntry(frame, textvariable=self.onsite_contact_phone_var)
+        self._add_form_row(frame, "เบอร์ติดต่อหน้างาน:", self.onsite_contact_phone_entry, 17)
+
+        # 🟢 [เพิ่มใหม่] 6. Special Request
+        self.special_request_entry = CTkEntry(frame, textvariable=self.special_request_var)
+        self._add_form_row(frame, "Special Request: *", self.special_request_entry, 18)
+        CTkLabel(frame, text="* บังคับใส่ (หากไม่มีให้พิมพ์ '-'หรือ 'ไม่มี')**สามารถระบุจำนวนสินค้าที่ส่งต่อ Lot ได้", font=CTkFont(size=11, slant="italic"), text_color="#D32F2F").grid(row=19, column=1, columnspan=2, sticky="w", padx=15, pady=(0, 5))
+
+        self._add_sub_header(frame, "ค่าขนส่ง", 21)
+        self.shipping_cost_entry = NumericEntry(frame)
+        self._add_item_row_with_vat(frame, "ค่าจัดส่ง:", self.shipping_cost_entry, self.shipping_vat_option_var, 22)
+        self.shipping_vat_var_display = CTkEntry(frame, textvariable=self.shipping_vat_calc_var, state="readonly", fg_color="gray85")
+        self._add_form_row(frame, "VAT 7% (ค่าจัดส่ง):", self.shipping_vat_var_display, 23)
+
+        self.relocation_cost_entry = NumericEntry(frame)
+        self._add_item_row_with_vat(frame, "ค่าย้าย:", self.relocation_cost_entry, self.relocation_vat_option_var, 24)
+
+        # --- ช่องแสดงผล VAT ของ "ค่าย้าย" ---
+        self.relocation_vat_display = CTkEntry(frame, textvariable=self.relocation_vat_calc_var, state="readonly", fg_color="gray85")
+        self._add_form_row(frame, "VAT 7% (ค่าย้าย):", self.relocation_vat_display, 25)
+
+    def _toggle_flex_days(self):
+        if self.requested_flex_var.get() == self.FLEX_DAYS:
+            self.requested_flex_days_entry.configure(state="normal", fg_color="#FFFFFF")
+        else:
+            self.requested_flex_days_var.set("")
+            self.requested_flex_days_entry.configure(state="disabled", fg_color="gray85")
+
+    @staticmethod
+    def _normalize_time(text):
+        """7 → 07:00 ; 730 → 07:30 ; 1330 / 13.30 → 13:30 ; ผิดรูปแบบ = คืนข้อความเดิมให้ตัวตรวจฟอร์มแจ้งเตือน"""
+        text = (text or "").strip().replace(".", ":")
+        if text in ("", "-"):
+            return None
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", text) or re.fullmatch(r"(\d{1,2})(\d{2})", text)
+        if m:
+            hour, minute = int(m.group(1)), int(m.group(2))
+        elif re.fullmatch(r"\d{1,2}", text):
+            hour, minute = int(text), 0
+        else:
+            return text
+        return f"{hour:02d}:{minute:02d}" if hour < 24 and minute < 60 else text
+
+    def _filter_time_keys(self, _event=None):
+        """รับเฉพาะตัวเลขกับ : . ยาวไม่เกิน 5 ตัว"""
+        text = self.requested_time_var.get()
+        clean = re.sub(r"[^0-9:.]", "", text)[:5]
+        if clean != text:
+            self.requested_time_var.set(clean)
+
+    def _format_time_entry(self, _event=None):
+        value = self._normalize_time(self.requested_time_var.get())
+        self.requested_time_var.set(value or "")
+        ok = value is None or re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value) is not None
+        self.requested_time_entry.configure(border_color="#9CA3AF" if ok else "#DC2626")
+
+    def _requested_time_value(self):
+        return self._normalize_time(self.requested_time_var.get())
+
+    def _requested_flex_value(self):
+        """0 = ต้องตรงวัน ; n = เลื่อนได้ไม่เกิน n วัน ; เลือกเลื่อนได้แต่ไม่ใส่จำนวนที่ถูกต้อง = None"""
+        if self.requested_flex_var.get() != self.FLEX_DAYS:
+            return 0
+        text = self.requested_flex_days_var.get().strip()
+        return int(text) if text.isdigit() and 0 < int(text) <= 365 else None
 
     def _toggle_customer_fields(self):
         if self.customer_type_var.get() == "ลูกค้าเก่า":
@@ -2657,17 +2850,13 @@ class CommissionApp(CTkFrame):
             self._load_project_options()
             self.project_select_menu.configure(state="normal")
             self.lot_name_entry.configure(state="normal")
-            self.lot_product_type_menu.configure(state="normal")
-            self.lot_product_type_var.set("- ไม่ระบุ -")
             self._on_project_selected(self.project_select_var.get())
             # ไม่ต้องผูก event เพิ่มเอง — _update_final_calculations() ที่ผูกกับทุกช่องอยู่แล้ว
             # จะเรียก _update_deposit_hint() ให้ทุกครั้งที่มันคำนวณ so_grand_total_var ใหม่
         else:
             self.project_select_menu.configure(state="disabled")
             self.lot_name_entry.configure(state="disabled")
-            self.lot_product_type_menu.configure(state="disabled")
             self.lot_name_var.set("")
-            self.lot_product_type_var.set("")
             self.project_lot_hint_label.configure(text="")
             self.project_lot_deposit_label.configure(text="")
             if hasattr(self, 'lot_manual_deposit_row'):
@@ -2936,13 +3125,12 @@ class CommissionApp(CTkFrame):
     def _populate_other_expenses_frame(self, parent):
         # <<< แก้ไข: จัด Layout ของ Frame นี้ใหม่ทั้งหมด >>>
         details_container = CTkFrame(parent, fg_color="transparent")
-        details_container.pack(fill="x", expand=True, pady=10)
+        details_container.pack(fill="x", pady=(0, 10))
         details_container.grid_columnconfigure(0, weight=1)
-        details_container.grid_columnconfigure(1, weight=1)
 
         # --- คอลัมน์ซ้าย: ส่วนลด/รายการเพิ่มเติม ---
         discounts_frame = self._create_section_frame(details_container, "ส่วนลด/รายการเพิ่มเติม")
-        discounts_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+        discounts_frame.grid(row=0, column=0, sticky="nsew")
         
         self.brokerage_fee_entry = NumericEntry(discounts_frame)
         self._add_form_row(discounts_frame, "ค่านายหน้า:", self.brokerage_fee_entry, 1)
@@ -2963,95 +3151,7 @@ class CommissionApp(CTkFrame):
 
         self.giveaway_no_vat_entry = CTkEntry(discounts_frame)
         self._add_form_row(discounts_frame, "ของแถมนอก SO (No Vat):", self.giveaway_no_vat_entry, 5)
-
-        # --- คอลัมน์ขวา: Delivery Note ---
-        delivery_frame = self._create_section_frame(details_container, "Delivery Note")
-        delivery_frame.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
-        delivery_frame.grid_columnconfigure(1, weight=1) # ทำให้คอลัมน์ที่ 2 ขยายได้
-
-        delivery_options = [
-            "ซัพพลายเออร์จัดส่ง", "Aplus Logistic ส่งหน้างาน", "ลูกค้ารับเองที่ซัพ",
-            "ลูกค้ารับเองที่คลัง 132", "ย้ายเข้าคลัง Aplus Logistic รอลูกค้ารับที่คลัง",
-            "ย้ายเข้าคลัง Aplus Logistic รอ Aplus Logistic จัดส่ง",
-            "ย้ายเข้าคลัง Lalamove รอลูกค้ารับที่คลัง 132", "ส่ง Lalamove ให้ลูกค้าหน้างาน",
-            "Aplus Logistic+ฝากส่งขนส่ง", "Lalamove +ฝากส่งขนส่ง"
-        ]
-        self.delivery_type_menu = CTkOptionMenu(delivery_frame, variable=self.delivery_type_var, values=delivery_options, command=self._on_delivery_type_change, **self.dropdown_style)
-        self._add_form_row(delivery_frame, "การจัดส่ง:", self.delivery_type_menu, 1)
-
-        self.pickup_location_entry = CTkEntry(delivery_frame, placeholder_text="ใส่ อำเภอ, จังหวัด หรือ Google map link")
-        self._add_form_row(delivery_frame, "Location เข้ารับ:", self.pickup_location_entry, 2)
-
-        # --- ส่วนของ "ค่าย้าย" ที่แก้ไขใหม่ ---
-        CTkLabel(delivery_frame, text="ค่าย้าย:", font=CTkFont(size=14)).grid(row=3, column=0, padx=15, pady=5, sticky="w")
-        relocation_entry_frame = CTkFrame(delivery_frame, fg_color="transparent")
-        relocation_entry_frame.grid(row=3, column=1, padx=(10,15), pady=5, sticky="ew")
-        self.relocation_cost_entry = NumericEntry(relocation_entry_frame)
-        self.relocation_cost_entry.pack(side="left", fill="x", expand=True, padx=(0,5))
-        
-        relocation_radio_frame = CTkFrame(relocation_entry_frame, fg_color="transparent")
-        relocation_radio_frame.pack(side="left")
-        CTkRadioButton(relocation_radio_frame, text="VAT", variable=self.relocation_vat_option_var, value="VAT").pack(side="left", padx=5)
-        CTkRadioButton(relocation_radio_frame, text="CASH", variable=self.relocation_vat_option_var, value="NO VAT").pack(side="left", padx=5)
-
-        # --- ช่องแสดงผล VAT ของ "ค่าย้าย" ---
-        self.relocation_vat_display = CTkEntry(delivery_frame, textvariable=self.relocation_vat_calc_var, state="readonly", fg_color="gray85")
-        self._add_form_row(delivery_frame, "VAT 7% (ค่าย้าย):", self.relocation_vat_display, 4)
-
-        # --- Widget ที่เหลือ ถูกเลื่อนลำดับแถวลงมา ---
-        self.date_to_wh_label = CTkLabel(delivery_frame, text="วันที่ย้ายเข้าคลัง:", font=CTkFont(size=14))
-        self.date_to_wh_label.grid(row=5, column=0, padx=15, pady=4, sticky="w")
-        self.date_to_wh_selector = DateSelector(delivery_frame, dropdown_style=self.dropdown_style, allow_empty=True)
-        self.date_to_wh_selector.grid(row=5, column=1, columnspan=2, padx=(10, 15), pady=4, sticky="ew")
-
-        self.date_to_customer_selector = DateSelector(delivery_frame, dropdown_style=self.dropdown_style, allow_empty=True)
-        self._add_form_row(delivery_frame, "วันที่จัดส่งลูกค้า:", self.date_to_customer_selector, 6)
-
-        self.pickup_rego_entry = CTkEntry(delivery_frame)
-        self._add_form_row(delivery_frame, "ทะเบียนเข้ารับ:", self.pickup_rego_entry, 7)
     # <<< END: CODE REPLACEMENT >>>
-
-    # 🟢 [เพิ่มฟังก์ชันใหม่] วาดฟอร์มรายละเอียดเพิ่มเติมหน้างาน
-    def _populate_additional_details_frame(self, parent):
-        frame = self._create_section_frame(parent, "รายละเอียดเพิ่มเติม (หน้างาน)")
-        frame.pack(fill="x", pady=(0, 10))
-        frame.grid_columnconfigure(1, weight=1)
-
-        # 1. แผนที่จัดส่ง
-        self.delivery_map_entry = CTkEntry(frame, textvariable=self.delivery_map_var)
-        self._add_form_row(frame, "แผนที่จัดส่ง:", self.delivery_map_entry, 1)
-        CTkLabel(frame, text="* หากมี - (ระบุ Google Map หรือ อำเภอ จังหวัด)", font=CTkFont(size=11, slant="italic"), text_color="gray50").grid(row=2, column=1, sticky="w", padx=15, pady=(0, 5))
-
-        # 2. ชื่อผู้ติดต่อหน้างาน
-        self.onsite_contact_name_entry = CTkEntry(frame, textvariable=self.onsite_contact_name_var)
-        self._add_form_row(frame, "ชื่อผู้ติดต่อหน้างาน:", self.onsite_contact_name_entry, 3)
-
-        # 3. เบอร์ติดต่อหน้างาน
-        self.onsite_contact_phone_entry = CTkEntry(frame, textvariable=self.onsite_contact_phone_var)
-        self._add_form_row(frame, "เบอร์ติดต่อหน้างาน:", self.onsite_contact_phone_entry, 4)
-
-        # 4. ประเภทรถ (Dropdown)
-        vehicle_options = [
-            "-", "กระบะ", "6 ล้อธรรมดา", "6 ล้อเฮียบ", "10 ล้อธรรมดา", "10 ล้อเฮียบ", 
-            "รถเทรลเลอร์", "รถเทรลเลอร์-เฮียบ", "lala มอไซ", "lala เก๋ง", 
-            "lala กระบะ", "lala กระบะตู้ทึบ","ลูกค้ารับเอง", "ฝากส่งขนส่งเอกชน-ชำระต้นทาง", "ฝากส่งขนส่งเอกชน-เก็บปลายทาง"
-        ]
-        self.vehicle_type_menu = CTkOptionMenu(frame, variable=self.vehicle_type_var, values=vehicle_options, **self.dropdown_style)
-        
-        # 🟢 [แก้ไขตรงนี้] เติม * เพื่อให้เซลส์รู้ว่าต้องเลือก
-        self._add_form_row(frame, "ประเภทรถ: *", self.vehicle_type_menu, 5)
-        # 🟢 [เพิ่มใหม่] 5. เงื่อนไขการลงสินค้า (Radio Button เลือกได้อย่างเดียว)
-        unloading_frame = CTkFrame(frame, fg_color="transparent")
-        unloading_frame.grid(row=6, column=1, padx=15, pady=4, sticky="w")
-        CTkRadioButton(unloading_frame, text="รวมลง", variable=self.unloading_status_var, value="รวมลง").pack(side="left", padx=(0, 15))
-        CTkRadioButton(unloading_frame, text="ไม่รวมลง", variable=self.unloading_status_var, value="ไม่รวมลง").pack(side="left")
-        self._add_form_row(frame, "เงื่อนไขลงสินค้า:", unloading_frame, 6)
-
-        # 🟢 [เพิ่มใหม่] 6. Special Request
-        self.special_request_entry = CTkEntry(frame, textvariable=self.special_request_var)
-        self._add_form_row(frame, "Special Request: *", self.special_request_entry, 7)
-        CTkLabel(frame, text="* บังคับใส่ (หากไม่มีให้พิมพ์ '-'หรือ 'ไม่มี')**สามารถระบุจำนวนสินค้าที่ส่งต่อ Lot ได้", font=CTkFont(size=11, slant="italic"), text_color="#D32F2F").grid(row=8, column=1, sticky="w", padx=15, pady=(0, 5))
-        
 
     def _populate_sales_services_frame(self, parent):
         frame = self._create_section_frame(parent, "ยอดขายและบริการ")
@@ -3084,90 +3184,54 @@ class CommissionApp(CTkFrame):
         self.other_service_vat_var_display = CTkEntry(frame, textvariable=self.other_service_vat_calc_var, state="readonly", fg_color="gray85")
         self._add_form_row(frame, "VAT 7% (บริการอื่นๆ):", self.other_service_vat_var_display, 8)
 
-    def _populate_shipping_frame(self, parent):
-        frame = self._create_section_frame(parent, "ค่าจัดส่ง"); frame.pack(fill="x", pady=(0,10)); frame.grid_columnconfigure(1, weight=1)
-        self.shipping_cost_entry = NumericEntry(frame); self._add_item_row_with_vat(frame, "ค่าจัดส่ง:", self.shipping_cost_entry, self.shipping_vat_option_var, 1)
-        self.shipping_vat_var_display = CTkEntry(frame, textvariable=self.shipping_vat_calc_var, state="readonly", fg_color="gray85"); self._add_form_row(frame, "VAT 7% (ค่าจัดส่ง):", self.shipping_vat_var_display, 2)
-        self.delivery_date_selector = DateSelector(frame, dropdown_style=self.dropdown_style, allow_empty=True); self._add_form_row(frame, "วันที่จัดส่ง:", self.delivery_date_selector, 3, columnspan=2)
+    # ── วันส่ง: ฟอร์มมีช่องเดียวคือวันที่ A ; คอลัมน์ delivery_date / date_to_customer ยังบันทึกอยู่
+    #    เพราะกระดานงาน รายงาน SLA และกติกาวันตัดรอบค่าคอมอ่านจาก 2 คอลัมน์นี้
+    def _delivery_dates_to_save(self):
+        """(delivery_date, date_to_customer) = วันที่ A ; ถ้าแก้ SO เดิมโดยไม่ได้เปลี่ยน A ให้คงค่าเดิมไว้
+        (วันส่งอาจถูกเลื่อนจากหน้า 'แก้ไข SO' ไปแล้ว ห้ามเขียนทับกลับ)"""
+        requested = self.requested_date_selector.get_date()
+        loaded = self._loaded_delivery
+        if loaded and str(requested)[:10] == loaded[0]:
+            return loaded[1] or requested, loaded[2] or requested
+        return requested, requested
 
-        # Warning label — แสดงเมื่อวันที่จัดส่งเกิน cutoff
-        self._delivery_cutoff_label = CTkLabel(
-            frame, text="", font=CTkFont(size=12, weight="bold"),
-            text_color="#DC2626", wraplength=380, justify="left"
-        )
-        self._delivery_cutoff_label.grid(row=4, column=1, columnspan=2, padx=(10, 15), pady=(0, 6), sticky="w")
-
-        self._cutoff_popup_shown = False  # ป้องกัน popup ซ้ำ
-        # Trace เมื่อวันหรือเดือนเปลี่ยน
-        self.delivery_date_selector.day_var.trace_add("write", lambda *_: self._check_delivery_date_cutoff())
-        self.delivery_date_selector.month_var.trace_add("write", lambda *_: self._check_delivery_date_cutoff())
+    def _cutoff_info(self):
+        """(วัน, เดือนส่ง, ปี ค.ศ., วันตัดรอบ) ถ้าวันส่งเกินวันตัดรอบของเดือนนั้น ไม่เกิน = None"""
+        value = self._delivery_dates_to_save()[0]
+        try:
+            d = datetime.strptime(str(value)[:10], "%Y-%m-%d")
+        except (ValueError, TypeError):
+            return None
+        cutoff = 21 if d.month in (2, 12) else 25
+        return (d.day, d.month, d.year, cutoff) if d.day > cutoff else None
 
     def _check_delivery_date_cutoff(self):
-        """เช็ควันที่จัดส่ง — ถ้าเกิน cutoff แสดง warning ให้ user เปลี่ยนรอบคอมเอง"""
-        try:
-            day_str = self.delivery_date_selector.day_var.get()
-            month_str = self.delivery_date_selector.month_var.get()
-            year_str = self.delivery_date_selector.year_var.get()
-            if not day_str or not month_str or not year_str or "-" in (day_str, month_str, year_str):
-                self._delivery_cutoff_label.configure(text="")
-                return
-
-            day = int(day_str)
-            thai_month_map = {"ม.ค.": 1, "ก.พ.": 2, "มี.ค.": 3, "เม.ย.": 4,
-                              "พ.ค.": 5, "มิ.ย.": 6, "ก.ค.": 7, "ส.ค.": 8,
-                              "ก.ย.": 9, "ต.ค.": 10, "พ.ย.": 11, "ธ.ค.": 12}
-            month_num = thai_month_map.get(month_str, 0)
-            year_be = int(year_str)
-
-            cutoff = 21 if month_num in (2, 12) else 25
-
-            if day > cutoff:
-                next_month_num = month_num + 1 if month_num < 12 else 1
-                next_year_be = year_be if month_num < 12 else year_be + 1
-                next_month_thai = self.thai_months[next_month_num - 1]
-                self._delivery_cutoff_label.configure(
-                    text=f"⚠️ วันที่จัดส่ง ({day_str}) เกินวันตัดรอบ ({cutoff})\n"
-                         f"กรุณาเปลี่ยนรอบคอมเป็น {next_month_thai} {next_year_be} ด้วยตัวเอง"
-                )
-            else:
-                self._delivery_cutoff_label.configure(text="")
-        except Exception:
-            pass
+        """เตือนใต้หัวข้อกำหนดวันส่ง ถ้าวันส่งเกินวันตัดรอบ ให้เซลส์เปลี่ยนรอบคอมเอง"""
+        info = self._cutoff_info()
+        if not info:
+            self._delivery_cutoff_label.configure(text="")
+            self._delivery_cutoff_label.grid_remove()
+            return
+        day, month, year, cutoff = info
+        next_month = month % 12 + 1
+        next_year_be = year + 543 + (1 if month == 12 else 0)
+        self._delivery_cutoff_label.grid()
+        self._delivery_cutoff_label.configure(
+            text=f"⚠️ วันส่ง ({day}) เกินวันตัดรอบ ({cutoff})\n"
+                 f"กรุณาเปลี่ยนรอบคอมเป็น {self.thai_months[next_month - 1]} {next_year_be} ด้วยตัวเอง")
 
     def _is_delivery_date_over_cutoff(self):
-        """คืนค่า True ถ้าวันที่จัดส่งเกิน cutoff และ commission month ยังไม่ถูกเปลี่ยนเป็นเดือนหน้าที่ถูกต้อง"""
-        try:
-            day_str = self.delivery_date_selector.day_var.get()
-            month_str = self.delivery_date_selector.month_var.get()
-            if not day_str or not month_str:
-                return False
-
-            day = int(day_str)
-            # map ชื่อย่อ (delivery date selector)
-            thai_month_map = {"ม.ค.": 1, "ก.พ.": 2, "มี.ค.": 3, "เม.ย.": 4,
-                              "พ.ค.": 5, "มิ.ย.": 6, "ก.ค.": 7, "ส.ค.": 8,
-                              "ก.ย.": 9, "ต.ค.": 10, "พ.ย.": 11, "ธ.ค.": 12}
-            # map ชื่อเต็ม (commission_month_var ใช้ชื่อเต็ม)
-            thai_full_month_map = {"มกราคม": 1, "กุมภาพันธ์": 2, "มีนาคม": 3,
-                                   "เมษายน": 4, "พฤษภาคม": 5, "มิถุนายน": 6,
-                                   "กรกฎาคม": 7, "สิงหาคม": 8, "กันยายน": 9,
-                                   "ตุลาคม": 10, "พฤศจิกายน": 11, "ธันวาคม": 12}
-            month_num = thai_month_map.get(month_str, 0)
-            cutoff = 21 if month_num in (2, 12) else 25
-
-            if day <= cutoff:
-                return False
-
-            # เดือนที่ commission ต้องเป็น = เดือนถัดจากวันจัดส่ง
-            required_comm_month = month_num + 1 if month_num < 12 else 1
-            comm_val = self.commission_month_var.get()
-            # รองรับทั้งชื่อเต็มและชื่อย่อ
-            comm_month_num = thai_full_month_map.get(comm_val) or thai_month_map.get(comm_val, 0)
-
-            # block ถ้า commission month ยังไม่ตรงกับเดือนที่ควรจะเป็น
-            return comm_month_num != required_comm_month
-        except Exception:
+        """True ถ้าวันส่งเกินวันตัดรอบ และรอบคอมยังไม่ได้เปลี่ยนเป็นเดือนถัดไป"""
+        info = self._cutoff_info()
+        if not info:
             return False
+        chosen = self.thai_month_map.get(self.commission_month_var.get())
+        return chosen != info[1] % 12 + 1
+
+    def _cutoff_message(self):
+        day, month, _year, cutoff = self._cutoff_info()
+        return (f"วันส่ง (วันที่ {day}) เกินวันตัดรอบที่ {cutoff}\n\n"
+                f"กรุณาเปลี่ยนรอบคอมมิชชั่นเป็น '{self.thai_months[month % 12]}' ก่อนบันทึก")
 
     def _populate_fees_frame(self, parent):
         frame = self._create_section_frame(parent, "ค่าธรรมเนียม"); frame.pack(fill="x", pady=(0,10)); frame.grid_columnconfigure(1, weight=1)
@@ -3179,7 +3243,7 @@ class CommissionApp(CTkFrame):
 
     def _populate_payment_frame(self, parent):
         frame = self._create_section_frame(parent, "รายละเอียดการโอนชำระ")
-        frame.pack(fill="x", expand=True, pady=10)
+        frame.pack(fill="x", pady=(0, 10))
         
         payment_options = ["ชำระสด", "โอน KBANK", "โอน TTB - ออมทรัพย์", "โอน TTB - กระแส", "โอน กรรมการ", "ชำระผ่านบัตรเครดิต"]
 
@@ -3471,7 +3535,7 @@ class CommissionApp(CTkFrame):
             "other_service_fee_vat_option": self.other_service_fee_vat_option.get(),
             "shipping_cost": utils.convert_to_float(self.shipping_cost_entry.get()),
             "shipping_vat_option": self.shipping_vat_option_var.get(),
-            "delivery_date": self.delivery_date_selector.get_date(),
+            "delivery_date": self._delivery_dates_to_save()[0],
             "credit_card_fee": utils.convert_to_float(self.credit_card_fee_entry.get()),
             
             # ✅ แก้ไขจุดนี้: เติม _var ให้ถูกต้องตามที่ประกาศไว้
@@ -3489,7 +3553,7 @@ class CommissionApp(CTkFrame):
             "pickup_location": self.pickup_location_entry.get().strip(),
             "relocation_cost": utils.convert_to_float(self.relocation_cost_entry.get()),
             "date_to_warehouse": self.date_to_wh_selector.get_date(),
-            "date_to_customer": self.date_to_customer_selector.get_date(),
+            "date_to_customer": self._delivery_dates_to_save()[1],
             "pickup_registration": self.pickup_rego_entry.get().strip(),
             "payment1_amount": utils.convert_to_float(self.payment1_amount_entry.get()), 
             "payment2_amount": utils.convert_to_float(self.payment2_amount_entry.get()),
@@ -3514,6 +3578,11 @@ class CommissionApp(CTkFrame):
             "onsite_contact_phone": self.onsite_contact_phone_var.get().strip(),
             "vehicle_type": self.vehicle_type_var.get(),
             "order_pur": self.order_pur_var.get().strip(),
+            "requested_date": self.requested_date_selector.get_date(),
+            "requested_time": self._requested_time_value(),
+            "requested_flex_days": self._requested_flex_value(),
+            "so_product_type": (None if self.lot_product_type_var.get() in ("", "- ไม่ระบุ -")
+                                else self.lot_product_type_var.get()),
             "special_request": self.special_request_var.get().strip(),   # 🟢 เพิ่มบรรทัดนี้
             "unloading_status": self.unloading_status_var.get(),
             
@@ -3532,25 +3601,14 @@ class CommissionApp(CTkFrame):
                             f"กรุณาตรวจสอบว่าไม่มีตัวอักษรแทรกเกินมา")
 
         if self._is_delivery_date_over_cutoff():
-            thai_month_map = {"ม.ค.": 1, "ก.พ.": 2, "มี.ค.": 3, "เม.ย.": 4,
-                              "พ.ค.": 5, "มิ.ย.": 6, "ก.ค.": 7, "ส.ค.": 8,
-                              "ก.ย.": 9, "ต.ค.": 10, "พ.ย.": 11, "ธ.ค.": 12}
-            month_str = self.delivery_date_selector.month_var.get()
-            month_num = thai_month_map.get(month_str, 0)
-            cutoff = 21 if month_num in (2, 12) else 25
-            next_month = self.thai_months[month_num % 12]
-            return False, (f"วันที่จัดส่งเกินวันตัดรอบ ({cutoff})\n"
-                           f"กรุณาเปลี่ยนรอบคอมมิชชั่นเป็น '{next_month}' ก่อนบันทึก")
+            return False, self._cutoff_message()
 
-        for label, selector in (("วันที่จัดส่ง", self.delivery_date_selector),
+        for label, selector in (("วันที่ลูกค้าต้องการ", self.requested_date_selector),
                                 ("วันที่ย้ายเข้าคลัง", self.date_to_wh_selector),
-                                ("วันที่จัดส่งลูกค้า", self.date_to_customer_selector),
                                 ("วันที่ชำระงวด 1", self.payment1_date_selector),
                                 ("วันที่ชำระงวด 2", self.payment2_date_selector)):
             if selector.is_partial():
                 return False, f"'{label}' เลือกไม่ครบ กรุณาเลือกวัน เดือน ปี ให้ครบ (หรือเลือก '-' ถ้ายังไม่ทราบ)"
-        if not data.get("delivery_date"):
-            return False, "กรุณาเลือก 'วันที่จัดส่ง' (ในส่วนค่าจัดส่ง) ก่อนทำการบันทึก"
         for number in (1, 2):
             if (data.get(f"payment{number}_amount") or 0) > 0 and not data.get(f"payment{number}_date"):
                 return False, f"มียอดโอนชำระงวด {number} แต่ยังไม่ได้เลือกวันที่ชำระ"
@@ -3558,16 +3616,24 @@ class CommissionApp(CTkFrame):
         if not data.get("order_pur"):
             return False,"กรุณากรอกข้อมูลในช่อง 'Order Pur' (ในส่วนรายละเอียดการขาย) ก่อนทำการบันทึก"
 
-        if self.is_project_lot_var.get():
-            lot_product_type = self.lot_product_type_var.get().strip()
-            if not lot_product_type or lot_product_type == "- ไม่ระบุ -":
-                return False, "กรุณาเลือก 'ประเภทสินค้า' ของ Lot นี้ก่อนทำการบันทึก (ติ๊ก 'เป็นงานโครงการ (Lot)' ไว้)"
+        if not data.get("so_product_type"):
+            return False, "กรุณาเลือก 'ประเภท SO' (STOCK / TRADE / MTO / ผสม) ในส่วนรายละเอียดการขาย ก่อนทำการบันทึก"
+
+        if not data.get("requested_date"):
+            return False, "กรุณาเลือก 'วันที่ลูกค้าต้องการ' (กล่องการจัดส่ง หัวข้อกำหนดวันส่ง) ก่อนทำการบันทึก"
+        if data.get("bill_date") and str(data["requested_date"])[:10] < str(data["bill_date"])[:10]:
+            return False, "'วันที่ลูกค้าต้องการ' (กล่องการจัดส่ง หัวข้อกำหนดวันส่ง) ต้องไม่ก่อนวันที่เปิด SO"
+        req_time = data.get("requested_time")
+        if req_time and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", req_time):
+            return False, f"เวลา '{req_time}' ไม่ถูกต้อง กรุณาพิมพ์แบบ 07:00"
+        if data.get("requested_flex_days") is None:
+            return False, "เลือก 'เลื่อนได้' แล้ว กรุณาใส่จำนวนวันเป็นตัวเลข (1 ขึ้นไป)"
 
         if not data.get("special_request"):
-            return False, "กรุณากรอก 'Special Request' ในส่วนรายละเอียดเพิ่มเติม (หากไม่มีให้พิมพ์ '-'หรือ 'ไม่มี')"
+            return False, "กรุณากรอก 'Special Request' ในกล่องการจัดส่ง (หากไม่มีให้พิมพ์ '-'หรือ 'ไม่มี')"
         
         if not data.get("vehicle_type") or data.get("vehicle_type") == "-":
-            return False, "กรุณาเลือก 'ประเภทรถ' ในส่วนรายละเอียดเพิ่มเติม (หน้างาน) ให้ถูกต้อง"
+            return False, "กรุณาเลือก 'ประเภทรถ' ในกล่องการจัดส่ง ให้ถูกต้อง"
 
         if data['customer_type'] == "ลูกค้าใหม่":
             if not data["customer_name"] or not data["customer_id"]:
@@ -3772,8 +3838,8 @@ class CommissionApp(CTkFrame):
                         widget.delete(0, tk.END)
 
         self.bill_date_selector.set_date(datetime.now())
-        for selector in [self.delivery_date_selector, self.payment1_date_selector, self.payment2_date_selector,
-                         self.date_to_wh_selector, self.date_to_customer_selector]:
+        self._loaded_delivery = None
+        for selector in [self.payment1_date_selector, self.payment2_date_selector, self.date_to_wh_selector]:
             selector.clear()
 
         self.so_number_var.set("SO")
@@ -3784,13 +3850,16 @@ class CommissionApp(CTkFrame):
         self.is_project_lot_var.set(False)
         self.project_select_var.set("")
         self.lot_name_var.set("")
-        self.lot_product_type_var.set("")
+        self.lot_product_type_var.set("- ไม่ระบุ -")
+        self.requested_date_selector.clear()
+        self.requested_time_var.set("")
+        self._format_time_entry()
+        self.requested_flex_var.set(self.FLEX_EXACT)
+        self._toggle_flex_days()
         if hasattr(self, "project_select_menu"):
             self.project_select_menu.configure(state="disabled")
         if hasattr(self, "lot_name_entry"):
             self.lot_name_entry.configure(state="disabled")
-        if hasattr(self, "lot_product_type_menu"):
-            self.lot_product_type_menu.configure(state="disabled")
         if hasattr(self, "project_lot_hint_label"):
             self.project_lot_hint_label.configure(text="")
         if hasattr(self, "project_lot_deposit_label"):

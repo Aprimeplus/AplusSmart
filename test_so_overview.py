@@ -67,3 +67,13 @@ def test_steps():
     assert so.step_index("PO In Progress", True, False) == 1
     assert so.step_index("PO In Progress", True, True) == 2
     assert so.step_index("PO Sent", True, False) == 4
+
+
+def test_sales_choice_wins_over_po_and_order_pur():
+    pt = so.product_type
+    assert pt(so_type="สินค้าสต็อค", warehouses=["คสค.00"], order_pur="PRICE") == so.STOCK
+    assert pt(so_type="สินค้าเทรด", order_pur="ST") == so.TRADE
+    assert pt(so_type="สินค้าสั่งผลิต", is_project=True) == so.MTO
+    assert pt(so_type="ผสม (เทรด+สต็อค+สั่งผลิต)") == so.MIXED
+    assert pt(so_type="สินค้าเทรด", is_project=True) == so.PROJECT
+    assert pt(so_type=None, order_pur="ST") == so.STOCK                   # SO เก่าที่ยังไม่ได้เลือก
