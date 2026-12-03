@@ -18,6 +18,7 @@ from customtkinter import (
 )
 
 import utils
+import so_overview
 from post_verify_alerts import po_snapshot, record_po_edit_if_changed, SALES_SIDE_STATUSES
 from paid_lock import is_po_paid, is_commission_paid, warn_locked
 from custom_widgets import DateSelector
@@ -2978,7 +2979,150 @@ class SOPopupWindow(CTkToplevel):
             print(f"[SOPopup] payout excess info error: {e}")
         return None
 
+    # ── ประเภท SO / กำหนดวันส่ง: Sales Manager แก้ได้ ฝ่ายอื่นดูอย่างเดียว ──────────
+    SITE_COLUMNS = ("delivery_map", "onsite_contact_name", "onsite_contact_phone")
+
+    def _can_edit_delivery_terms(self):
+        return (getattr(self.app_container, "current_user_role", "") or "") == "Sales Manager"
+
+    def _load_delivery_info(self):
+        """อ่านจาก DB ตรงๆ ไม่พึ่งข้อมูลที่หน้าที่เปิดมาส่งให้ (บางหน้าส่งมาไม่ครบคอลัมน์หรือค้างของเก่า)"""
+        so_id = (self.sales_data if self.sales_data is not None else {}).get('id')
+        if so_id is None:
+            return {}
+        conn = None
+        try:
+            conn = self.app_container.get_connection()
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT so_product_type, requested_date, requested_time, requested_flex_days, "
+                            "delivery_date, date_to_customer, delivery_map, onsite_contact_name, onsite_contact_phone "
+                            "FROM commissions WHERE id = %s", (int(so_id),))
+                return dict(cur.fetchone() or {})
+        except Exception as e:
+            print(f"[SOPopup] load delivery info error: {e}")
+            return {}
+        finally:
+            if conn:
+                self.app_container.release_connection(conn)
+
+    def _add_sub_header(self, frame, text, row):
+        holder = CTkFrame(frame, fg_color="transparent")
+        holder.grid(row=row, column=0, columnspan=3, padx=15, pady=(10, 2), sticky="ew")
+        CTkFrame(holder, height=2, fg_color="#CBD5E1").pack(fill="x", pady=(0, 6))
+        CTkLabel(holder, text=text, font=CTkFont(size=15, weight="bold"), text_color=self.sale_theme["header"]).pack(anchor="w")
+
+    def _add_text_row(self, frame, label_text, text, row, color="#111827"):
+        CTkLabel(frame, text=label_text, font=CTkFont(size=14)).grid(row=row, column=0, padx=(15, 10), pady=4, sticky="w")
+        CTkLabel(frame, text=text, font=CTkFont(size=14), text_color=color, anchor="w").grid(
+            row=row, column=1, columnspan=2, padx=(10, 15), pady=4, sticky="w")
+
+    def _create_so_type_row(self, frame, row):
+        from commission_app import CommissionApp            # import ตอนใช้ กันวนกัน
+        current = self.delivery_info.get("so_product_type") or ""
+        self.so_type_var = tk.StringVar(value=current)
+        if not self._can_edit_delivery_terms():
+            names = {value: short for short, value in CommissionApp.SO_TYPE_CHOICES}
+            self._add_text_row(frame, "ประเภท SO:", f"{names[current]} — {current}" if current in names
+                               else current or "ไม่ได้ระบุ", row)
+            return
+        CTkLabel(frame, text="ประเภท SO:", font=CTkFont(size=14)).grid(row=row, column=0, padx=(15, 10), pady=4, sticky="w")
+        holder = CTkFrame(frame, fg_color="transparent")
+        holder.grid(row=row, column=1, columnspan=2, padx=(10, 15), pady=4, sticky="w")
+        buttons = {}
+
+        def paint(*_):
+            for value, button in buttons.items():
+                on = value == self.so_type_var.get()
+                button.configure(fg_color="#2F6FC8" if on else "#FFFFFF", text_color="#FFFFFF" if on else "#1F2937",
+                                 border_color="#2F6FC8" if on else "#CBD5E1",
+                                 hover_color="#2860AD" if on else "#EFF6FF")
+
+        for text, value in CommissionApp.SO_TYPE_CHOICES:
+            buttons[value] = CTkButton(holder, text=text, width=80, height=32, corner_radius=6, border_width=1,
+                                       font=CTkFont(size=13, weight="bold"),
+                                       command=lambda v=value: self.so_type_var.set(v))
+            buttons[value].pack(side="left", padx=(0, 6))
+        self.so_type_var.trace_add("write", paint)
+        paint()
+
+    def _create_requested_date_rows(self, frame, row):
+        """4 แถว: วันที่ต้องการ / เวลา / ความยืดหยุ่น / วันส่งในระบบ"""
+        info = self.delivery_info
+        day, time_text, flex = so_overview.delivery_initial(info)
+        has_requested = info.get("requested_date") is not None
+        system = so_overview.th_short(info.get("delivery_date"))
+        customer = so_overview.th_short(info.get("date_to_customer"))
+        if customer not in ("-", system):
+            system = f"{system} · จัดส่งลูกค้า {customer}"
+
+        if not self._can_edit_delivery_terms():
+            self._add_text_row(frame, "วันที่ต้องการ:",
+                               so_overview.th_short(info.get("requested_date")) if has_requested else "ไม่ได้ระบุ", row)
+            self._add_text_row(frame, "เวลา:", f"{time_text} น." if time_text else "ไม่ได้ระบุ", row + 1)
+            self._add_text_row(frame, "ความยืดหยุ่น:", "ไม่ได้ระบุ" if info.get("requested_flex_days") is None
+                               else "ต้องตรงวัน" if flex == 0 else f"เลื่อนได้ไม่เกิน {flex} วัน", row + 2)
+            self._add_text_row(frame, "วันส่งในระบบ:", system, row + 3)
+            return
+
+        from commission_app import CommissionApp
+        exact, flexible = CommissionApp.FLEX_EXACT, CommissionApp.FLEX_DAYS
+        self.requested_selector = DateSelector(frame, dropdown_style=self.dropdown_style, allow_empty=True)
+        if day:
+            self.requested_selector.set_date(datetime.strptime(day, "%Y-%m-%d"))
+        CTkLabel(frame, text="วันที่ต้องการ:", font=CTkFont(size=14)).grid(row=row, column=0, padx=(15, 10), pady=4, sticky="w")
+        self.requested_selector.grid(row=row, column=1, columnspan=2, padx=(10, 15), pady=4, sticky="w")
+
+        self.requested_time_var = tk.StringVar(value=time_text)
+        CTkLabel(frame, text="เวลา:", font=CTkFont(size=14)).grid(row=row + 1, column=0, padx=(15, 10), pady=4, sticky="w")
+        time_row = CTkFrame(frame, fg_color="transparent")
+        time_row.grid(row=row + 1, column=1, columnspan=2, padx=(10, 15), pady=4, sticky="w")
+        entry = CTkEntry(time_row, textvariable=self.requested_time_var, width=80, justify="center")
+        entry.pack(side="left")
+        for event in ("<FocusOut>", "<Return>"):
+            entry.bind(event, lambda _e: self.requested_time_var.set(
+                CommissionApp._normalize_time(self.requested_time_var.get()) or ""))
+        CTkLabel(time_row, text="น.  (ไม่บังคับ)", font=CTkFont(size=12), text_color="gray45").pack(side="left", padx=8)
+
+        self.requested_flex_var = tk.StringVar(value=flexible if flex > 0 else exact)
+        self.requested_flex_days_var = tk.StringVar(value=str(flex) if flex > 0 else "")
+        CTkLabel(frame, text="ความยืดหยุ่น:", font=CTkFont(size=14)).grid(row=row + 2, column=0, padx=(15, 10), pady=4, sticky="w")
+        flex_row = CTkFrame(frame, fg_color="transparent")
+        flex_row.grid(row=row + 2, column=1, columnspan=2, padx=(10, 15), pady=4, sticky="w")
+        days_entry = CTkEntry(flex_row, textvariable=self.requested_flex_days_var, width=60)
+
+        def toggle(_value=None):
+            if self.requested_flex_var.get() == flexible:
+                days_entry.configure(state="normal", fg_color="#FFFFFF")
+            else:
+                self.requested_flex_days_var.set("")
+                days_entry.configure(state="disabled", fg_color="gray85")
+
+        CTkOptionMenu(flex_row, variable=self.requested_flex_var, values=[exact, flexible], width=140,
+                      command=toggle, **self.dropdown_style).pack(side="left")
+        CTkLabel(flex_row, text="ไม่เกิน", font=CTkFont(size=14)).pack(side="left", padx=(12, 6))
+        days_entry.pack(side="left")
+        CTkLabel(flex_row, text="วัน", font=CTkFont(size=14)).pack(side="left", padx=6)
+        toggle()
+        self._add_text_row(frame, "วันส่งในระบบ:", system, row + 3, "gray45")
+
+    def _delivery_term_changes(self):
+        """(คอลัมน์ที่ต้องบันทึก, ข้อความผิดพลาด) — ไม่ใช่ Sales Manager = ไม่เขียนอะไรเลย"""
+        if not self._can_edit_delivery_terms():
+            return {}, None
+        from commission_app import CommissionApp
+        flex = 0
+        if self.requested_flex_var.get() == CommissionApp.FLEX_DAYS:
+            text = self.requested_flex_days_var.get().strip()
+            flex = int(text) if text.isdigit() and 0 < int(text) <= 365 else None
+        if self.requested_selector.is_partial():
+            return {}, "กรุณาระบุวันที่ลูกค้าต้องการให้ครบ (วัน เดือน ปี)"
+        return so_overview.delivery_changes(
+            self.delivery_info, self.so_type_var.get(), self.requested_selector.get_date(),
+            CommissionApp._normalize_time(self.requested_time_var.get()) or "", flex,
+            self.popup_widgets['bill_date_selector'].get_date())
+
     def _create_so_data_form_content(self, parent_frame):
+        self.delivery_info = self._load_delivery_info()
         _info = self._payout_excess_info()
         if _info:
             CTkLabel(parent_frame, text=_info, justify="left", anchor="w", wraplength=620, font=CTkFont(size=13),
@@ -2999,6 +3143,7 @@ class SOPopupWindow(CTkToplevel):
         CTkOptionMenu(com_frame, variable=self.so_shared_vars['commission_year_var'], values=years, width=90, **self.dropdown_style).pack(side="left")
         
         self._add_form_row(f1, "รอบคอมมิชชั่น:", com_frame, 'commission_period_frame', 5)
+        self._create_so_type_row(f1, 6)
 
         # Section 2: Sales and Services
         f2 = self._create_so_section_frame(parent_frame, "ยอดขายและบริการ")
@@ -3006,13 +3151,12 @@ class SOPopupWindow(CTkToplevel):
         self._add_item_row_with_vat(f2, "ค่าบริการตัด/เจาะ:", 'cutting_drilling_fee_entry', 'cutting_drilling_fee_vat_option', 'cutting_drilling_vat_calc_var', 2)
         self._add_item_row_with_vat(f2, "ค่าบริการอื่นๆ:", 'other_service_fee_entry', 'other_service_fee_vat_option', 'other_service_vat_calc_var', 3)
         
-        # Section 3: Shipping Cost
-        f3 = self._create_so_section_frame(parent_frame, "ค่าจัดส่ง")
-        self._add_item_row_with_vat(f3, "ค่าจัดส่ง:", 'shipping_cost_entry', 'shipping_vat_option_var', 'shipping_vat_calc_var', 1)
-        self._add_form_row(f3, "วันที่จัดส่ง:", DateSelector(f3, dropdown_style=self.dropdown_style, allow_empty=True), 'delivery_date_selector', 2)
+        # Section 3: การจัดส่ง (กล่องเดียว แบ่งหัวข้อย่อย เหมือนหน้าสร้าง SO)
+        f4 = self._create_so_section_frame(parent_frame, "🚚 การจัดส่ง")
+        self._add_sub_header(f4, "กำหนดวันส่ง — วันที่ลูกค้าต้องการ", 1)
+        self._create_requested_date_rows(f4, 2)             # แถว 2–5
 
-        # Section 4: Delivery Note
-        f4 = self._create_so_section_frame(parent_frame, "Delivery Note")
+        self._add_sub_header(f4, "วิธีจัดส่ง", 6)
         delivery_options = [
             "ซัพพลายเออร์จัดส่ง", "Aplus Logistic ส่งหน้างาน", "ลูกค้ารับเองที่ซัพ",
             "ลูกค้ารับเองที่คลัง 132", "ย้ายเข้าคลัง Aplus Logistic รอลูกค้ารับที่คลัง",
@@ -3020,12 +3164,10 @@ class SOPopupWindow(CTkToplevel):
             "ย้ายเข้าคลัง Lalamove รอลูกค้ารับที่คลัง 132", "ส่ง Lalamove ให้ลูกค้าหน้างาน",
             "Aplus Logistic+ฝากส่งขนส่ง", "Lalamove +ฝากส่งขนส่ง"
         ]
-        self._add_form_row(f4, "การจัดส่ง:", CTkOptionMenu(f4, variable=self.so_shared_vars['delivery_type_var'], values=delivery_options, **self.dropdown_style), 'delivery_type_menu', 1)
-        self._add_form_row(f4, "Location เข้ารับ:", CTkEntry(f4, placeholder_text="ใส่ อำเภอ, จังหวัด หรือ Google map link"), 'pickup_location_entry', 2)
-        self._add_item_row_with_vat(f4, "ค่าย้าย:", 'relocation_cost_entry', 'relocation_cost_vat_option', 'relocation_vat_calc_var', 3)
-        self._add_form_row(f4, "วันที่ย้ายเข้าคลัง:", DateSelector(f4, dropdown_style=self.dropdown_style, allow_empty=True), 'date_to_wh_selector', 4)
-        self._add_form_row(f4, "วันที่จัดส่งลูกค้า:", DateSelector(f4, dropdown_style=self.dropdown_style, allow_empty=True), 'date_to_customer_selector', 5)
-        self._add_form_row(f4, "ทะเบียนเข้ารับ:", CTkEntry(f4), 'pickup_rego_entry', 6)
+        self._add_form_row(f4, "การจัดส่ง:", CTkOptionMenu(f4, variable=self.so_shared_vars['delivery_type_var'], values=delivery_options, **self.dropdown_style), 'delivery_type_menu', 7)
+        self._add_form_row(f4, "Location เข้ารับ:", CTkEntry(f4, placeholder_text="ใส่ อำเภอ, จังหวัด หรือ Google map link"), 'pickup_location_entry', 8)
+        self._add_form_row(f4, "วันที่ย้ายเข้าคลัง:", DateSelector(f4, dropdown_style=self.dropdown_style, allow_empty=True), 'date_to_wh_selector', 9)
+        self._add_form_row(f4, "ทะเบียนเข้ารับ:", CTkEntry(f4), 'pickup_rego_entry', 10)
 
         vehicle_options = [
             "-", "กระบะ", "6 ล้อธรรมดา", "6 ล้อเฮียบ", "10 ล้อธรรมดา", "10 ล้อเฮียบ",
@@ -3033,16 +3175,25 @@ class SOPopupWindow(CTkToplevel):
             "lala กระบะ", "lala กระบะตู้ทึบ", "ลูกค้ารับเอง",
             "ฝากส่งขนส่งเอกชน-ชำระต้นทาง", "ฝากส่งขนส่งเอกชน-เก็บปลายทาง"
         ]
-        self._add_form_row(f4, "ประเภทรถ:", CTkOptionMenu(f4, variable=self.so_shared_vars['vehicle_type_var'], values=vehicle_options, **self.dropdown_style), 'vehicle_type_menu', 7)
+        self._add_form_row(f4, "ประเภทรถ:", CTkOptionMenu(f4, variable=self.so_shared_vars['vehicle_type_var'], values=vehicle_options, **self.dropdown_style), 'vehicle_type_menu', 11)
 
-        # เงื่อนไขลงสินค้า และ Special Request
+        # เงื่อนไขลงสินค้า
         if 'unloading_status_var' not in self.so_shared_vars:
             self.so_shared_vars['unloading_status_var'] = tk.StringVar(value="ไม่รวมลง")
         unloading_frame = CTkFrame(f4, fg_color="transparent")
         CTkRadioButton(unloading_frame, text="รวมลง", variable=self.so_shared_vars['unloading_status_var'], value="รวมลง").pack(side="left", padx=5)
         CTkRadioButton(unloading_frame, text="ไม่รวมลง", variable=self.so_shared_vars['unloading_status_var'], value="ไม่รวมลง").pack(side="left", padx=5)
-        self._add_form_row(f4, "เงื่อนไขลงสินค้า:", unloading_frame, 'unloading_status_radio', 8)
-        self._add_form_row(f4, "Special Request:", CTkEntry(f4), 'special_request_entry', 9)
+        self._add_form_row(f4, "เงื่อนไขลงสินค้า:", unloading_frame, 'unloading_status_radio', 12)
+
+        self._add_sub_header(f4, "หน้างาน", 13)
+        self._add_form_row(f4, "แผนที่จัดส่ง:", CTkEntry(f4), 'delivery_map_entry', 14)
+        self._add_form_row(f4, "ชื่อผู้ติดต่อหน้างาน:", CTkEntry(f4), 'onsite_contact_name_entry', 15)
+        self._add_form_row(f4, "เบอร์ติดต่อหน้างาน:", CTkEntry(f4), 'onsite_contact_phone_entry', 16)
+        self._add_form_row(f4, "Special Request:", CTkEntry(f4), 'special_request_entry', 17)
+
+        self._add_sub_header(f4, "ค่าขนส่ง", 18)
+        self._add_item_row_with_vat(f4, "ค่าจัดส่ง:", 'shipping_cost_entry', 'shipping_vat_option_var', 'shipping_vat_calc_var', 19)
+        self._add_item_row_with_vat(f4, "ค่าย้าย:", 'relocation_cost_entry', 'relocation_cost_vat_option', 'relocation_vat_calc_var', 20)
 
         # Section 5: Fees and Discounts
         f5 = self._create_so_section_frame(parent_frame, "ค่าธรรมเนียมและส่วนลด")
@@ -3280,7 +3431,7 @@ class SOPopupWindow(CTkToplevel):
         key_map = {
             'bill_date': 'bill_date_selector', 'customer_name': 'customer_name_entry', 'customer_id': 'customer_id_entry',
             'credit_term': 'credit_term_entry', 'sales_service_amount': 'sales_amount_entry', 'cutting_drilling_fee': 'cutting_drilling_fee_entry',
-            'other_service_fee': 'other_service_fee_entry', 'shipping_cost': 'shipping_cost_entry', 'delivery_date': 'delivery_date_selector',
+            'other_service_fee': 'other_service_fee_entry', 'shipping_cost': 'shipping_cost_entry',
             'credit_card_fee': 'credit_card_fee_entry', 'transfer_fee': 'transfer_fee_entry', 'wht_3_percent': 'wht_fee_entry',
             'brokerage_fee': 'brokerage_fee_entry', 'coupons': 'coupon_value_entry', 
             
@@ -3301,7 +3452,8 @@ class SOPopupWindow(CTkToplevel):
             'payment_before_vat': 'payment_before_vat_entry', 
             'payment_no_vat': 'payment_no_vat_entry',
             
-            'date_to_customer': 'date_to_customer_selector', 'pickup_registration': 'pickup_rego_entry',
+            'pickup_registration': 'pickup_rego_entry', 'delivery_map': 'delivery_map_entry',
+            'onsite_contact_name': 'onsite_contact_name_entry', 'onsite_contact_phone': 'onsite_contact_phone_entry',
             'relocation_cost_vat_option': 'relocation_cost_vat_option',
             'brokerage_vat_option': 'brokerage_vat_option_var'
         }
@@ -3321,6 +3473,9 @@ class SOPopupWindow(CTkToplevel):
                 if widget_or_var:
                     set_val(widget_or_var, data.get(db_key))
             
+            for column in self.SITE_COLUMNS:       # ใช้ค่าจาก DB กันหน้าที่เปิดมาส่งข้อมูลไม่ครบ
+                set_val(self.popup_widgets.get(f"{column}_entry"), self.delivery_info.get(column) or "")
+
             # 2. [สำคัญ] ใส่ข้อมูล Payment ที่เราเตรียมไว้ (Fallback logic)
             set_val(self.popup_widgets.get('payment1_amount_entry'), val_p1_amt)
             set_val(self.popup_widgets.get('payment2_amount_entry'), val_p2_amt)
@@ -3369,10 +3524,12 @@ class SOPopupWindow(CTkToplevel):
         key_map = {
             'customer_name_entry': 'customer_name', 'customer_id_entry': 'customer_id', 'credit_term_entry': 'credit_term',
             'pickup_location_entry': 'pickup_location', 'pickup_rego_entry': 'pickup_registration',
-            'bill_date_selector': 'bill_date', 'delivery_date_selector': 'delivery_date', 
+            'bill_date_selector': 'bill_date',
+            'delivery_map_entry': 'delivery_map', 'onsite_contact_name_entry': 'onsite_contact_name',
+            'onsite_contact_phone_entry': 'onsite_contact_phone',
             'payment1_date_selector': 'payment1_date', 'payment2_date_selector': 'payment2_date',
             'payment1_amount_entry': 'payment1_amount', 'payment2_amount_entry': 'payment2_amount',
-            'date_to_wh_selector': 'date_to_warehouse', 'date_to_customer_selector': 'date_to_customer',
+            'date_to_wh_selector': 'date_to_warehouse',
             'sales_amount_entry': 'sales_service_amount', 'cutting_drilling_fee_entry': 'cutting_drilling_fee',
             'other_service_fee_entry': 'other_service_fee', 'shipping_cost_entry': 'shipping_cost',
             'relocation_cost_entry': 'relocation_cost', 'credit_card_fee_entry': 'credit_card_fee',
@@ -3515,6 +3672,18 @@ class SOPopupWindow(CTkToplevel):
         updated_data['payment_date'] = main_payment_date
         updated_data['timestamp'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        for column in self.SITE_COLUMNS:           # ไม่ได้แก้ = ไม่เขียนทับ
+            if updated_data.get(column, "") == (self.delivery_info.get(column) or ""):
+                updated_data.pop(column, None)
+
+        # ประเภท SO / กำหนดวันส่ง (เฉพาะ Sales Manager และเฉพาะช่องที่แก้จริง; ล้างเวลา = เขียน NULL)
+        terms, terms_error = self._delivery_term_changes()
+        if terms_error:
+            messagebox.showwarning("ข้อมูลไม่ถูกต้อง", terms_error, parent=self)
+            return
+        updated_data.update(terms)
+        terms_note = "".join(f" | {k}: {self.delivery_info.get(k)} → {v}" for k, v in terms.items())
+
         # =====================================================================
         # เริ่มกระบวนการบันทึก
         # =====================================================================
@@ -3539,7 +3708,7 @@ class SOPopupWindow(CTkToplevel):
                     cursor.execute("""
                         INSERT INTO audit_log (action, table_name, record_id, user_info, changes, timestamp)
                         VALUES (%s, %s, %s, %s, %s, NOW())
-                    """, ('Edit SO (Fix Cash Calc)', 'commissions', so_id, self.app_container.current_user_key, "Saved with corrected calculations"))
+                    """, ('Edit SO (Fix Cash Calc)', 'commissions', so_id, self.app_container.current_user_key, "Saved with corrected calculations" + terms_note))
 
             conn.commit()
             success = True 

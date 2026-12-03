@@ -62,6 +62,37 @@ def test_build_and_filter_table():
     assert so.filter_table(t, "owe", {"SO": "so2"}).empty
 
 
+def test_requested_terms():
+    d = date(2026, 12, 14)
+    assert so.requested_terms(None, "07:00", 0) == ""
+    assert so.requested_terms(float("nan")) == ""
+    assert so.requested_terms(d, "07:00", 0, d) == "ต้องตรงวัน · 07:00 น."
+    assert so.requested_terms(d, None, 7.0, d) == "เลื่อนได้ 7 วัน"
+    assert so.requested_terms(d, "", float("nan"), d) == ""
+    assert so.requested_terms(d, "13:30", 0) == "14/12/69 · ต้องตรงวัน · 13:30 น."
+    # วันส่งถูกแก้ทีหลัง → ต้องบอกวันที่ลูกค้าต้องการด้วย ไม่ให้เข้าใจว่า "ต้องตรงวัน" คือวันส่งใหม่
+    assert so.requested_terms(d, None, 0, date(2026, 12, 20)) == "14/12/69 · ต้องตรงวัน"
+
+
+def test_delivery_changes_for_sales_manager():
+    old = {"so_product_type": None, "requested_date": None, "requested_time": None, "requested_flex_days": None,
+           "delivery_date": date(2026, 12, 20), "date_to_customer": date(2026, 12, 22)}
+    assert so.delivery_initial(old) == ("2026-12-22", "", 0)
+    # SO เก่าที่ไม่ได้แตะช่องไหน ต้องไม่ถูกเติมค่าเอง
+    assert so.delivery_changes(old, "", "2026-12-22", "", 0) == ({}, None)
+    # แก้แค่เวลา ไม่ย้ายวันส่งในระบบ
+    out, err = so.delivery_changes(old, "", "2026-12-22", "07:00", 0)
+    assert err is None and "delivery_date" not in out and out["requested_time"] == "07:00"
+    # เปลี่ยนวัน → วันส่งในระบบตามไปด้วย และล้างเวลาเป็น None
+    out, err = so.delivery_changes(old, "สินค้าเทรด", "2026-12-28", "", 5, date(2026, 12, 1))
+    assert err is None and out == {"so_product_type": "สินค้าเทรด", "requested_date": "2026-12-28",
+                                   "requested_time": None, "requested_flex_days": 5,
+                                   "delivery_date": "2026-12-28", "date_to_customer": "2026-12-28"}
+    for args in ((None, "", 0), ("2026-12-28", "25:00", 0), ("2026-12-28", "", None), ("2026-11-01", "", 0)):
+        out, err = so.delivery_changes(old, "", *args, bill_date=date(2026, 12, 1))
+        assert out == {} and err
+
+
 def test_steps():
     assert so.step_index("Pending PU", False, False) == 0
     assert so.step_index("PO In Progress", True, False) == 1

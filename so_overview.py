@@ -102,6 +102,62 @@ def th_short(d):
     return "-" if d is None or pd.isna(d) else f"{d.day:02d}/{d.month:02d}/{(d.year + 543) % 100:02d}"
 
 
+def requested_terms(requested, time=None, flex_days=None, delivery=None):
+    """เงื่อนไขวันส่งที่ลูกค้าต้องการ เช่น "ต้องตรงวัน · 07:00 น." — SO เก่าที่ไม่มีวันที่ต้องการ = ""
+    ใส่วันที่ที่ลูกค้าต้องการนำหน้า เมื่อไม่ได้ส่ง delivery มา หรือวันส่งถูกแก้จนไม่ตรงกันแล้ว"""
+    if requested is None or pd.isna(requested):
+        return ""
+    requested = pd.Timestamp(requested).date()
+    parts = []
+    if delivery is None or pd.isna(delivery) or pd.Timestamp(delivery).date() != requested:
+        parts.append(th_short(requested))
+    if flex_days is not None and not pd.isna(flex_days):
+        parts.append("ต้องตรงวัน" if int(flex_days) == 0 else f"เลื่อนได้ {int(flex_days)} วัน")
+    if isinstance(time, str) and time.strip():
+        parts.append(f"{time.strip()} น.")
+    return " · ".join(parts)
+
+
+def _day(value):
+    return None if value is None or pd.isna(value) else pd.Timestamp(value).date()
+
+
+def delivery_initial(loaded):
+    """ค่าตั้งต้นของช่องกำหนดวันส่งในหน้าแก้ SO: (วันที่ "YYYY-MM-DD" / None, เวลา, จำนวนวันที่เลื่อนได้)
+    SO เก่าที่ไม่มีวันที่ลูกค้าต้องการ ใช้วันส่งเดิมในระบบ"""
+    day = next((d for d in (_day(loaded.get(k)) for k in ("requested_date", "date_to_customer", "delivery_date")) if d), None)
+    time = loaded.get("requested_time")
+    flex = loaded.get("requested_flex_days")
+    return (day.isoformat() if day else None, time.strip() if isinstance(time, str) else "",
+            0 if flex is None or pd.isna(flex) else int(flex))
+
+
+def delivery_changes(loaded, so_type, day, time, flex, bill_date=None):
+    """สิ่งที่ต้องบันทึกเมื่อ Sales Manager แก้ประเภท SO / กำหนดวันส่ง → (dict คอลัมน์ที่เปลี่ยน, ข้อความผิดพลาด)
+    ไม่ได้แตะช่องไหน = ไม่เขียนคอลัมน์นั้น (SO เก่าจึงไม่ถูกเติมค่าเองตอนแก้เรื่องอื่น)
+    day = "YYYY-MM-DD" / None ; time = "HH:MM" / "" ; flex = int, None คือกรอกจำนวนวันไม่ถูกต้อง"""
+    out = {}
+    if so_type and so_type != loaded.get("so_product_type"):
+        out["so_product_type"] = so_type
+    old_day, old_time, old_flex = delivery_initial(loaded)
+    time = (time or "").strip()
+    if (day, time, flex) == (old_day, old_time, old_flex):
+        return out, None
+    if day is None:
+        return {}, "กรุณาระบุวันที่ลูกค้าต้องการให้ครบ (วัน เดือน ปี)"
+    if time and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", time):
+        return {}, f"เวลา '{time}' ไม่ถูกต้อง (ตัวอย่าง 07:00, 13:30)"
+    if flex is None:
+        return {}, "เลือก 'เลื่อนได้' ต้องใส่จำนวนวัน 1–365"
+    bill = _day(bill_date)
+    if bill and day < bill.isoformat():
+        return {}, "วันที่ลูกค้าต้องการต้องไม่ก่อนวันที่เปิด SO"
+    out.update(requested_date=day, requested_time=time or None, requested_flex_days=flex)
+    if day != old_day:                      # เปลี่ยนวันจริง → วันส่งในระบบตามไปด้วย (เหมือนหน้าสร้าง SO)
+        out.update(delivery_date=day, date_to_customer=day)
+    return out, None
+
+
 def pay_label(required, paid, outstanding):
     if required <= drs.TOL or outstanding <= drs.TOL:
         return "ครบ"
@@ -113,12 +169,14 @@ def pay_label(required, paid, outstanding):
 # ----------------------------------------------------------------------------- โหลดข้อมูล
 def load_info(engine, so_numbers):
     """ข้อมูลเสริมต่อ SO: วันที่บิล วิธีส่ง ประเภทงาน เลข PO วันเปิด PO ใบแรก — index = เลข SO"""
-    cols = ["bill_date", "delivery_type", "ptype", "po_numbers", "first_po", "is_project"]
+    cols = ["bill_date", "delivery_type", "ptype", "po_numbers", "first_po", "is_project",
+            "requested_date", "requested_time", "requested_flex_days"]
     if not so_numbers:
         return pd.DataFrame(columns=cols)
     sos = list({str(s) for s in so_numbers})
     base = pd.read_sql_query(
-        "SELECT DISTINCT ON (c.so_number) c.so_number, c.bill_date::date AS bill_date, c.delivery_type, c.order_pur, c.so_product_type "
+        "SELECT DISTINCT ON (c.so_number) c.so_number, c.bill_date::date AS bill_date, c.delivery_type, c.order_pur, c.so_product_type, "
+        "c.requested_date, c.requested_time, c.requested_flex_days "
         "FROM commissions c WHERE c.is_active = 1 AND c.so_number = ANY(%(s)s) ORDER BY c.so_number, c.id DESC",
         engine, params={"s": sos})
     lots = pd.read_sql_query("SELECT so_number, product_type FROM project_lots WHERE so_number = ANY(%(s)s)",
@@ -139,7 +197,8 @@ def load_info(engine, so_numbers):
         so = r.so_number
         rows.append((so, r.bill_date, r.delivery_type,
                      product_type(lot_map.get(so), wh_map.get(so), r.order_pur, so in lot_map, r.so_product_type),
-                     po_map.get(so, []), first_po.get(so), so in lot_map))
+                     po_map.get(so, []), first_po.get(so), so in lot_map,
+                     r.requested_date, r.requested_time, r.requested_flex_days))
     return pd.DataFrame(rows, columns=["so_number"] + cols).set_index("so_number")
 
 
@@ -158,7 +217,7 @@ TABLE_COLUMNS = [("วันที่", 85, False), ("SO", 140, False), ("คว
                  ("เซลส์", 105, False), ("ประเภทงาน", 95, False), ("Purchase", 150, False), ("จัดซื้อ (PU)", 105, False),
                  ("ค่าสินค้า", 120, True), ("ค่าบริการ", 100, True), ("ค่าขนส่ง", 100, True), ("ก่อน VAT", 120, True),
                  ("VAT 7%", 105, True), ("รวมสุทธิ", 120, True), ("ต่าง", 80, True), ("ชำระ", 100, False),
-                 ("ค้างชำระ", 120, True), ("วันส่ง", 85, False), ("D-x", 60, False), ("การจัดส่ง", 220, False),
+                 ("ค้างชำระ", 120, True), ("วันส่ง", 85, False), ("เงื่อนไขส่ง", 160, False), ("D-x", 60, False), ("การจัดส่ง", 220, False),
                  ("สถานะจัดซื้อ", 140, False)]
 MONEY = ["ค่าสินค้า", "ค่าบริการ", "ค่าขนส่ง", "ก่อน VAT", "VAT 7%", "รวมสุทธิ", "ค้างชำระ"]
 
@@ -177,6 +236,8 @@ def build_table(df, info):
                r.pu or UNASSIGNED, float(r.goods), float(r.service), float(r.ship), pre, vat_of(pre, r.required),
                float(r.required), "" if r.dq_diff is None or pd.isna(r.dq_diff) else f"{abs(r.dq_diff):,.0f}",
                pay_label(r.required, r.paid, r.outstanding), float(r.outstanding) + 0.0, th_short(r.delivery),
+               (requested_terms(i.get("requested_date"), i.get("requested_time"), i.get("requested_flex_days"),
+                                r.delivery) if i is not None else "") or "-",
                "-" if r.n == drs.NO_DELIVERY else _d_label(int(r.n)),
                (i["delivery_type"] if i is not None else None) or "-", STATUS_TH.get(r.status, r.status)]
         out.append(row + [r.level, int(r.n)])
@@ -462,6 +523,9 @@ class SODetailWindow(CTkToplevel):
         line(f"เซลส์ {r['sale_key'] or '-'} · จัดซื้อ {r['pu'] or UNASSIGNED} · {STATUS_TH.get(r['status'], r['status'])}")
         if info is not None:
             line(f"วันที่เปิด SO {th_short(info['bill_date'])} · การจัดส่ง {info['delivery_type'] or '-'}")
+            wanted = requested_terms(info["requested_date"], info["requested_time"], info["requested_flex_days"])
+            if wanted:
+                line(f"📅 ลูกค้าต้องการ {wanted}", "#1D4ED8")
 
         title("ขั้นตอน")
         steps = CTkFrame(body, fg_color="transparent")

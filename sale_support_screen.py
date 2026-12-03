@@ -488,6 +488,12 @@ class SOShortnoteSearchDialog(CTkToplevel):
             date_to_wh   = _fmt_date_be(so_data.get('date_to_warehouse'))
             date_to_cust = _fmt_date_be(so_data.get('date_to_customer'))
 
+            # เวลาและเงื่อนไขเลื่อนของวันที่ลูกค้าต้องการ (SO เก่าไม่มี = ไม่ขึ้นบรรทัดนี้)
+            from so_overview import requested_terms
+            wanted = requested_terms(so_data.get('requested_date'), so_data.get('requested_time'),
+                                     so_data.get('requested_flex_days'), so_data.get('date_to_customer'))
+            wanted_line = f"เงื่อนไขวันส่ง : {wanted}\n" if wanted else ""
+
             delivery_type = so_data.get('delivery_type') or '-'
             order_pur_val = so_data.get('order_pur') or '-'
             rego = so_data.get('pickup_registration') or '-'
@@ -565,6 +571,7 @@ class SOShortnoteSearchDialog(CTkToplevel):
                 f"{separator}\n"
                 f"วันที่ย้ายสินค้าเข้าคลัง132 : {date_to_wh}\n"
                 f"วันที่จัดส่งลูกค้า : {date_to_cust}\n"
+                f"{wanted_line}"
                 f"การจัดส่ง : {delivery_type}\n"
                 f"Location เข้ารับ : {pickup_loc}\n"
                 f"ผู้ติดต่อ/เบอร์โทร : {contact_name} {contact_phone}\n"
