@@ -49,6 +49,7 @@ from markup_guide_screen import MarkupGuideTab
 import utils
 from post_verify_alerts import sync_so_status_after_po_save, sales_side_warning
 from paid_lock import cur_is_so_paid, cur_is_po_paid, LOCK_MSG
+import po_delivery
 
 # 🟢 พจนานุกรมแปลสถานะเป็นภาษาไทย (เอาไว้แสดงผลบนหน้าจอ UI)
 STATUS_THAI_MAP = {
@@ -1294,6 +1295,7 @@ class ProductEditDialog(CTkToplevel):
 
 class PurchasingScreen(CTkFrame):
     PO_PREFIXES = ("PO", "ST", "MT")      # ชนิดเลขที่เอกสารที่เลือกได้ในฟอร์มสั่งซื้อ
+    ITEM_STATUSES = ("Stock", "Trade", "MT")   # สถานะรายการสินค้า (MT = สินค้าสั่งผลิต)
 
     
     def __init__(self, master, app_container, user_key=None, user_name=None, user_role=None, initial_so_number=None):
@@ -2228,7 +2230,19 @@ class PurchasingScreen(CTkFrame):
         CTkRadioButton(mode_frame, text="Single PO/ST", variable=self.po_mode_var, value="Single-PO").pack(side="left")
         CTkRadioButton(mode_frame, text="Multiple PO/ST", variable=self.po_mode_var, value="Multiple-PO").pack(side="left", padx=10)
         
-    def _on_po_number_type_changed(self, *args): self._validate_po_input()
+    def _on_po_number_type_changed(self, *args):
+        self._validate_po_input()
+        self._sync_item_status_with_po_type()
+
+    def _sync_item_status_with_po_type(self):
+        """เลือกเอกสาร MT → ทุกรายการเป็น MT ให้ (ยังเปลี่ยนรายบรรทัดได้) ; เปลี่ยนออกจาก MT → รายการ MT กลับเป็น Stock"""
+        selected, previous = self.po_number_type_var.get(), getattr(self, "_previous_po_type", "PO")
+        self._previous_po_type = selected
+        for row in self.product_rows:
+            if selected == "MT" and previous != "MT":
+                row["status_var"].set("MT")
+            elif selected != "MT" and previous == "MT" and row["status_var"].get() == "MT":
+                row["status_var"].set("Stock")
 
     @staticmethod
     def _extract_po_core(number: str) -> str:
@@ -2587,10 +2601,23 @@ class PurchasingScreen(CTkFrame):
 
     def _rearrange_product_rows(self):
         for idx, row_dict in enumerate(self.product_rows):
-            row_num = idx + 1
-            for col, widget in enumerate(row_dict["widgets"]):
-                if widget.winfo_exists():
-                    widget.grid(row=row_num, column=col, padx=1, pady=1, sticky="ew")
+            self._grid_product_row(row_dict, idx)
+
+    def _grid_product_row(self, row_dict, idx):
+        """สินค้า 1 รายการใช้ 2 แถวกริด: แถวสินค้า และแถววันของ (โชว์เฉพาะสถานะ MT)"""
+        delivery = row_dict["delivery"]
+        for col, widget in enumerate(w for w in row_dict["widgets"] if w is not delivery):
+            if widget.winfo_exists():
+                widget.grid(row=idx * 2 + 1, column=col, padx=1, pady=1, sticky="ew")
+        if delivery.winfo_exists():
+            if row_dict["status_var"].get() == "MT":
+                delivery.grid(row=idx * 2 + 2, column=0, columnspan=12, padx=1, pady=(0, 4), sticky="ew")
+            else:
+                delivery.grid_remove()
+
+    def _on_item_status_changed(self, row_dict):
+        if row_dict in self.product_rows and row_dict["delivery"].winfo_exists():
+            self._grid_product_row(row_dict, self.product_rows.index(row_dict))
 
     def _update_delete_button_commands(self):
         for idx, row_dict in enumerate(self.product_rows):
@@ -2622,8 +2649,8 @@ class PurchasingScreen(CTkFrame):
         product_name_var = tk.StringVar()
         warehouse_var = tk.StringVar()
 
-        status_var = tk.StringVar(value="Stock")
-        status_menu = CTkOptionMenu(self.products_frame, variable=status_var, values=["Stock", "Trade"], **self.dropdown_style)
+        status_var = tk.StringVar(value="MT" if self.po_number_type_var.get() == "MT" else "Stock")
+        status_menu = CTkOptionMenu(self.products_frame, variable=status_var, values=list(self.ITEM_STATUSES), **self.dropdown_style)
         
         product_code_entry = AutoCompleteEntry(
             self.products_frame, 
@@ -2666,10 +2693,11 @@ class PurchasingScreen(CTkFrame):
             delete_button 
         ]
 
-        for col, widget in enumerate(widgets):
-            widget.grid(row=row_num, column=col, padx=1, pady=1, sticky="ew")
+        delivery_row = po_delivery.InlineDeliveryRow(self.products_frame, dropdown_style=self.dropdown_style)
+        widgets.append(delivery_row)          # อยู่ใน widgets ด้วย เพื่อให้ถูกลบพร้อมแถวสินค้า
         
         row_dict = {
+            "delivery": delivery_row,
             "status_var": status_var, "code": product_code_entry, "name": product_name_entry,
             "warehouse": warehouse_entry, "qty": qty_entry, "weight": weight_entry,
             "price": price_entry, "discount_entry": discount_value_entry,
@@ -2682,6 +2710,8 @@ class PurchasingScreen(CTkFrame):
         }
         
         self.product_rows.append(row_dict)
+        self._grid_product_row(row_dict, len(self.product_rows) - 1)
+        status_var.trace_add("write", lambda *_args, r=row_dict: self._on_item_status_changed(r))
         
         product_code_entry.command = lambda selection_dict, r=row_dict: self._on_product_selected(selection_dict, r)
 
@@ -3228,6 +3258,12 @@ class PurchasingScreen(CTkFrame):
                 self._po_saving = False
                 return
 
+        delivery_entries, delivery_error = self._gather_delivery_entries()
+        if delivery_error:
+            messagebox.showwarning("วันของ (MT) ไม่ถูกต้อง", delivery_error, parent=self)
+            self._po_saving = False
+            return
+
         loading_label = show_loading_message(self, f"กำลังบันทึก PO สถานะ '{status}'...")
 
         save_buttons = self._find_save_buttons(); self._disable_buttons(save_buttons)
@@ -3304,6 +3340,10 @@ class PurchasingScreen(CTkFrame):
                         items_values = [(new_po_id, item['product_name'], item['status'], item['product_code'], item['warehouse'], item['quantity'], item['weight_per_unit'], item['unit_price'], item['discount_value'], item['discount_type'], item['total_weight'], item['total_price']) for item in items]
                         psycopg2.extras.execute_values(cursor, "INSERT INTO purchase_order_items (purchase_order_id, product_name, status, product_code, warehouse, quantity, weight_per_unit, unit_price, discount_value, discount_type, total_weight, total_price) VALUES %s", items_values)
 
+                    if delivery_entries:      # วัน B/C ของรายการ MT เก็บในตารางแยก อยู่ transaction เดียวกับ PO
+                        po_delivery.save_from_form(cursor.connection.cursor(cursor_factory=psycopg2.extras.RealDictCursor),
+                                                   new_po_id, delivery_entries, self.user_key)
+
                     if payments:
                         payments_values = [(
                             new_po_id, 
@@ -3379,6 +3419,35 @@ class PurchasingScreen(CTkFrame):
         
         self.async_helper.run_in_background(save_work, on_success, on_error)
         
+    def _gather_delivery_entries(self):
+        """ค่า B/C/สถานะซัพ ของแถว MT ในฟอร์ม → (รายการที่ต้องบันทึก, ข้อความผิดพลาด)"""
+        entries = []
+        for row in self.product_rows:
+            code, name = row["code"].get().strip(), row["name"].get().strip()
+            if row["status_var"].get() != "MT" or not name:
+                continue
+            try:
+                values = row["delivery"].values()
+            except ValueError as e:
+                return [], f"{code or name}: {e}"
+            entries.append({"item_key": po_delivery.item_key(code, name), "product_code": code, "product_name": name,
+                            "values": values, "loaded": row["delivery"].loaded,
+                            "loaded_key": row["delivery"].loaded_key, "reason": row["delivery"].reason()})
+        return po_delivery.merge_form_rows(entries)
+
+    def _load_delivery_into_rows(self, po_id):
+        conn = self.app_container.get_connection()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cursor:
+                saved = po_delivery.load_saved(cursor, po_id)
+        finally:
+            conn.rollback()
+            self.app_container.release_connection(conn)
+        for row in self.product_rows:
+            key = po_delivery.item_key(row["code"].get(), row["name"].get())
+            if key in saved:
+                row["delivery"].set_values(key, saved[key])
+
     def _find_save_buttons(self):
         save_buttons = []
         for child in self.winfo_children():
@@ -3525,6 +3594,7 @@ class PurchasingScreen(CTkFrame):
                     last_row["price"].insert(0, f"{(item.get('unit_price') or 0):.3f}")
                     last_row["discount_entry"].insert(0, f"{(item.get('discount_value') or 0):.2f}")
                     last_row["discount_type_var"].set(str(item.get("discount_type") or "บาท"))
+                self._load_delivery_into_rows(po_id)
             
             if po_data.get("vat_7_percent_checked"): self.vat_checkbox.select()
             else: self.vat_checkbox.deselect()

@@ -19,6 +19,7 @@ from customtkinter import (
 
 import utils
 import so_overview
+import po_delivery
 from post_verify_alerts import po_snapshot, record_po_edit_if_changed, SALES_SIDE_STATUSES
 from paid_lock import is_po_paid, is_commission_paid, warn_locked
 from custom_widgets import DateSelector
@@ -711,14 +712,12 @@ class PurchaseDetailWindow(CTkToplevel):
         # --- Stock/Trade status (col 0) --- อยู่หน้าสุด
         _status_val = item_data.get('status') or 'Stock'
         status_var = tk.StringVar(value=_status_val)
-        status_menu = CTkOptionMenu(row_frame, variable=status_var, values=["Stock", "Trade"], width=80,
-                                        fg_color="#1D4ED8" if _status_val == "Stock" else "#B45309",
-                                        button_color="#1E40AF" if _status_val == "Stock" else "#92400E")
+        colors = {"Stock": ("#1D4ED8", "#1E40AF"), "Trade": ("#B45309", "#92400E"), "MT": ("#7E22CE", "#6B21A8")}
+        fg, button = colors.get(_status_val, colors["Trade"])
+        status_menu = CTkOptionMenu(row_frame, variable=status_var, values=list(colors), width=80,
+                                    fg_color=fg, button_color=button)
         def _on_status_change(val, menu=status_menu):
-            menu.configure(
-                fg_color="#1D4ED8" if val == "Stock" else "#B45309",
-                button_color="#1E40AF" if val == "Stock" else "#92400E"
-            )
+            menu.configure(fg_color=colors[val][0], button_color=colors[val][1])
         status_menu.configure(command=_on_status_change)
         status_menu.grid(row=0, column=0, padx=5, sticky="ew")
 
@@ -1444,6 +1443,25 @@ class PurchaseDetailWindow(CTkToplevel):
             close_button.grid(row=0, column=1, padx=(5,0), pady=vertical_padding, sticky="ew")
 
         self._apply_paid_lock_ui()
+        self._add_delivery_button()
+
+    def _add_delivery_button(self):
+        """PO ที่มีรายการสั่งผลิต (MT) → ปุ่มลงวันผลิตเสร็จ/รับของ/สถานะซัพ (ใช้ได้แม้ PO อนุมัติแล้ว ไม่เกี่ยวกับเงิน)"""
+        try:
+            if not po_delivery.has_mt_items(self.app_container, self.purchase_id):
+                return
+        except Exception as e:
+            print(f"delivery button error: {e}")
+            return
+        CTkButton(self.button_frame, text="📅 อัปเดตวันของ (สินค้าสั่งผลิต)", height=36, fg_color="#7E22CE",
+                  hover_color="#6B21A8", command=self._open_delivery_window).grid(
+            row=1, column=0, columnspan=4, padx=5, pady=(0, 10), sticky="ew")
+
+    def _open_delivery_window(self):
+        window = po_delivery.DeliveryUpdateWindow(self, self.app_container, self.purchase_id)
+        self.wait_window(window)
+        if self.winfo_exists():
+            self.grab_set()                     # คืน grab ให้หน้า PO
 
     def _apply_paid_lock_ui(self):
         """SO จ่ายค่าคอมแล้ว (Paid) → PO ล็อก ดูอย่างเดียว: ปิดปุ่มบันทึก/ตีกลับ/อนุมัติ/ปฏิเสธ"""

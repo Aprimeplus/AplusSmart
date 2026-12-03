@@ -265,11 +265,12 @@ class SOPendingDetailWindow(CTkToplevel):
         style = ttk.Style(self); style.theme_use("default"); style.configure("Treeview.Heading", font=('Roboto', 14, 'bold')); style.configure("Treeview", rowheight=28, font=('Roboto', 12))
         
         # [แก้ไข 1] เพิ่มชื่อคอลัมน์ 'Code' และ 'Warehouse'
-        columns = ['เลขที่ PO', 'ซัพพลายเออร์', 'รหัสสินค้า', 'ชื่อสินค้า', 'คลัง', 'Stock/Trade', 'จำนวน', 'ราคา/หน่วย', 'ส่วนลด', 'ราคารวม']
+        columns = ['เลขที่ PO', 'ซัพพลายเออร์', 'รหัสสินค้า', 'ชื่อสินค้า', 'คลัง', 'สถานะ', 'จำนวน', 'ราคา/หน่วย', 'ส่วนลด', 'ราคารวม']
 
         tree = ttk.Treeview(self.tree_frame, columns=columns, show='headings')
         tree.tag_configure("stock", background="#DBEAFE", foreground="#1E40AF")   # Stock — ฟ้า
         tree.tag_configure("trade", background="#FEF9C3", foreground="#854D0E")   # Trade — เหลือง
+        tree.tag_configure("mt", background="#F3E8FF", foreground="#6B21A8")      # MT สั่งผลิต — ม่วง
 
         for col in columns:
             width = 120
@@ -279,7 +280,7 @@ class SOPendingDetailWindow(CTkToplevel):
             elif col == 'เลขที่ PO':     width = 130
             elif col == 'รหัสสินค้า':   width = 100
             elif col == 'คลัง':          width = 80;  anchor = 'center'
-            elif col == 'Stock/Trade':   width = 85;  anchor = 'center'
+            elif col == 'สถานะ':         width = 85;  anchor = 'center'
             elif col == 'ส่วนลด':        width = 80;  anchor = 'e'
             elif col in ['จำนวน', 'ราคา/หน่วย', 'ราคารวม']: anchor = 'e'
             tree.heading(col, text=col)
@@ -287,7 +288,7 @@ class SOPendingDetailWindow(CTkToplevel):
 
         for _, row in self.df.iterrows():
             item_status = str(row.get('item_status', 'Stock') or 'Stock')
-            tag = "trade" if item_status == "Trade" else "stock"
+            tag = {"Trade": "trade", "MT": "mt"}.get(item_status, "stock")
             values = (
                 row['po_number'],
                 row['supplier_name'],

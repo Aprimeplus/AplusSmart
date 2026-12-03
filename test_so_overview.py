@@ -93,6 +93,13 @@ def test_delivery_changes_for_sales_manager():
         assert out == {} and err
 
 
+def test_mt_item_status_means_made_to_order():
+    assert so.product_type(item_statuses=["Stock", "MT"]) == so.MTO
+    assert so.product_type(so_type="สินค้าเทรด", item_statuses=["MT"]) == so.MTO
+    assert so.product_type(so_type="ผสม (เทรด+สต็อค+สั่งผลิต)", item_statuses=["MT"]) == so.MIXED
+    assert so.product_type(so_type="สินค้าเทรด", item_statuses=["Trade", None]) == so.TRADE
+
+
 def test_steps():
     assert so.step_index("Pending PU", False, False) == 0
     assert so.step_index("PO In Progress", True, False) == 1

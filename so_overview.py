@@ -34,11 +34,13 @@ def type_from_choice(value):
     return None
 
 
-def product_type(lot_type=None, warehouses=(), order_pur=None, is_project=False, so_type=None):
+def product_type(lot_type=None, warehouses=(), order_pur=None, is_project=False, so_type=None, item_statuses=()):
     """ประเภทงานของ SO 1 ใบ — ลำดับ: MTO > โครงการ > ประเภทที่เซลส์เลือกใน SO > รหัสคลังใน PO > Order Pur
+    MTO = เซลส์/Lot ระบุสั่งผลิต หรือจัดซื้อตั้งสถานะรายการใน PO เป็น MT (ยกเว้นเซลส์เลือก "ผสม" ไว้แล้ว)
     (SO เก่าที่ยังไม่ได้เลือกประเภท จะดูจาก PO / Order Pur เหมือนเดิม)"""
     chosen = type_from_choice(so_type)
-    if chosen == MTO or type_from_choice(lot_type) == MTO:
+    made_to_order = chosen != MIXED and any(str(s).strip().upper() == "MT" for s in item_statuses or ())
+    if chosen == MTO or type_from_choice(lot_type) == MTO or made_to_order:
         # lot แบบ "ผสม (…+สั่งผลิต)" ให้ผลเป็นผสม ไม่ใช่ MTO (type_from_choice ตรวจคำว่าผสมก่อน)
         return MTO
     if is_project:
@@ -185,18 +187,19 @@ def load_info(engine, so_numbers):
         f"SELECT so_number, po_number, timestamp::date AS d FROM purchase_orders "
         f"WHERE so_number = ANY(%(s)s) AND status NOT IN {_DEAD_PO} ORDER BY id", engine, params={"s": sos})
     wh = pd.read_sql_query(
-        f"SELECT p.so_number, i.warehouse FROM purchase_order_items i JOIN purchase_orders p ON p.id = i.purchase_order_id "
+        f"SELECT p.so_number, i.warehouse, i.status FROM purchase_order_items i JOIN purchase_orders p ON p.id = i.purchase_order_id "
         f"WHERE p.so_number = ANY(%(s)s) AND p.status NOT IN {_DEAD_PO} AND COALESCE(i.product_code, '') NOT LIKE 'EXP%%'",
         engine, params={"s": sos})
     lot_map = dict(zip(lots["so_number"], lots["product_type"]))
     po_map = pos.groupby("so_number")["po_number"].apply(list).to_dict() if len(pos) else {}
     first_po = pos.groupby("so_number")["d"].min().to_dict() if len(pos) else {}
     wh_map = wh.groupby("so_number")["warehouse"].apply(list).to_dict() if len(wh) else {}
+    item_map = wh.groupby("so_number")["status"].apply(list).to_dict() if len(wh) else {}
     rows = []
     for r in base.itertuples():
         so = r.so_number
         rows.append((so, r.bill_date, r.delivery_type,
-                     product_type(lot_map.get(so), wh_map.get(so), r.order_pur, so in lot_map, r.so_product_type),
+                     product_type(lot_map.get(so), wh_map.get(so), r.order_pur, so in lot_map, r.so_product_type, item_map.get(so)),
                      po_map.get(so, []), first_po.get(so), so in lot_map,
                      r.requested_date, r.requested_time, r.requested_flex_days))
     return pd.DataFrame(rows, columns=["so_number"] + cols).set_index("so_number")
