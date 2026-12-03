@@ -47,6 +47,20 @@ def test_merge_form_rows_writes_only_touched_items():
     assert pd_.merge_form_rows([_row(values={"pickup_time": "10:00"})])[1]
 
 
+def test_lateness_compares_c_with_a():
+    a = date(2026, 12, 12)
+    level = lambda *args, **k: pd_.lateness(*args, **k)[0]
+    assert pd_.lateness(None, None, None, ("2026-12-20", "")) is None
+    assert level(a, "07:00", 0, None) == "unknown"
+    assert level(a, "07:00", 0, ("2026-12-14", "")) == "late"
+    assert level(a, "", 5, ("2026-12-14", "")) == "tight"
+    assert level(a, "07:00", 0, ("2026-12-12", "16:00")) == "late"
+    assert level(a, "", 0, ("2026-12-12", "")) == "tight"
+    assert level(a, "", 0, ("2026-12-10", "")) == "ok"
+    assert level(a, "", 0, ("2026-12-10", ""), missing=1) == "unknown"
+    assert level(a, "", float("nan"), ("2026-12-13", ""), missing=1) == "late"
+
+
 def test_latest_pickup_over_the_whole_so():
     items = [{"pickup_date": "2026-12-10", "pickup_time": "10:00"},
              {"pickup_date": "2026-12-11", "pickup_time": "16:00"}, {}]

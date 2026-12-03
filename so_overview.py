@@ -12,6 +12,7 @@ import pandas as pd
 from customtkinter import CTkToplevel, CTkFrame, CTkLabel, CTkButton, CTkEntry, CTkFont, CTkScrollableFrame
 
 import daily_report_sales as drs
+import po_delivery
 from canvas_board import clean_text
 from daily_report_purchasing import _d_label, UNASSIGNED
 
@@ -479,6 +480,64 @@ class SODetailWindow(CTkToplevel):
         if self.on_change:
             self.on_change()
 
+    def _timeline(self, body, info, title, line):
+        """ไทม์ไลน์วันส่ง A → B → C (อ่านอย่างเดียว) ; ไม่มีทั้งวันที่ลูกค้าต้องการและรายการ MT = ไม่แสดง"""
+        try:
+            items = po_delivery.load_so(self.app_container, self.so_number)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            line(f"โหลดวันของไม่สำเร็จ: {e}", "#B91C1C")
+            return
+        wanted = info["requested_date"] if info is not None else None
+        has_wanted = wanted is not None and not pd.isna(wanted)
+        if not has_wanted and not items:
+            return
+        title("ไทม์ไลน์วันส่ง")
+        boxes = CTkFrame(body, fg_color="transparent")
+        boxes.pack(fill="x", padx=8)
+        boxes.grid_columnconfigure((0, 1, 2), weight=1, uniform="timeline")
+
+        def box(column, head, value, note, filled):
+            frame = CTkFrame(boxes, fg_color="#F0FDF4" if filled else "#F3F4F6", border_width=1,
+                             border_color="#86EFAC" if filled else "#D1D5DB")
+            frame.grid(row=0, column=column, padx=(0, 6), sticky="nsew")
+            CTkLabel(frame, text=head, font=CTkFont(size=12), text_color="#4B5563").pack(anchor="w", padx=10, pady=(6, 0))
+            CTkLabel(frame, text=value, font=CTkFont(size=16, weight="bold")).pack(anchor="w", padx=10)
+            CTkLabel(frame, text=note, font=CTkFont(size=11), text_color="#6B7280", wraplength=190, justify="left",
+                     anchor="w").pack(anchor="w", padx=10, pady=(0, 6))
+
+        if has_wanted:
+            terms = requested_terms(wanted, info["requested_time"], info["requested_flex_days"], wanted)
+            box(0, "A · ลูกค้าต้องการ", th_short(pd.Timestamp(wanted)), terms or "-", True)
+        else:
+            box(0, "A · ลูกค้าต้องการ", "—", "SO นี้ไม่ได้ระบุไว้", False)
+        for column, (prefix, head) in enumerate((("ready", "B · ผลิตเสร็จ"), ("pickup", "C · รับของ")), start=1):
+            latest, missing = po_delivery.latest_pickup(items, prefix)
+            if not items:
+                box(column, head, "—", "ไม่มีรายการสั่งผลิต (MT) ใน PO", False)
+                continue
+            value = th_short(pd.Timestamp(latest[0])) + (f" {latest[1]}" if latest[1] else "") if latest else "—"
+            note = f"ยังไม่ลง {missing} จาก {len(items)} รายการ" if missing else f"ช้าที่สุดจาก {len(items)} รายการ"
+            box(column, head, value, note, bool(latest) and not missing)
+
+        if items:
+            latest, missing = po_delivery.latest_pickup(items)
+            result = po_delivery.lateness(wanted, info["requested_time"] if info is not None else None,
+                                          info["requested_flex_days"] if info is not None else None, latest, missing)
+            if result:
+                color, mark = {"late": ("#B91C1C", "⚠ "), "tight": ("#B45309", "⚠ "),
+                               "ok": ("#166534", "✓ "), "unknown": ("#6B7280", "• ")}[result[0]]
+                line(mark + result[1], color)
+        for item in items:
+            v = po_delivery.clean(item)
+            checked = item.get("checked_at")
+            line(f"{item['po_number']} · {item.get('product_code') or '-'} {clean_text(item.get('product_name')) or ''} "
+                 f"× {item['quantity']:,.2f}\n     B {po_delivery.th_date(v['ready_date'], v['ready_time'])}"
+                 f"  ·  C {po_delivery.th_date(v['pickup_date'], v['pickup_time'])}"
+                 f"  ·  {v['supplier_status'] or 'ยังไม่มีสถานะ'}"
+                 + (f"  ·  เช็คล่าสุด {checked:%d/%m %H:%M}" if checked else ""))
+
     def _open_po(self, po_id):
         from history_windows import PurchaseDetailWindow
         PurchaseDetailWindow(master=self, app_container=self.app_container, purchase_id=po_id,
@@ -526,9 +585,6 @@ class SODetailWindow(CTkToplevel):
         line(f"เซลส์ {r['sale_key'] or '-'} · จัดซื้อ {r['pu'] or UNASSIGNED} · {STATUS_TH.get(r['status'], r['status'])}")
         if info is not None:
             line(f"วันที่เปิด SO {th_short(info['bill_date'])} · การจัดส่ง {info['delivery_type'] or '-'}")
-            wanted = requested_terms(info["requested_date"], info["requested_time"], info["requested_flex_days"])
-            if wanted:
-                line(f"📅 ลูกค้าต้องการ {wanted}", "#1D4ED8")
 
         title("ขั้นตอน")
         steps = CTkFrame(body, fg_color="transparent")
@@ -538,6 +594,8 @@ class SODetailWindow(CTkToplevel):
             ok = i < done
             CTkLabel(steps, text=("✓ " if ok else f"{i + 1}. ") + name, corner_radius=6, width=150,
                      fg_color="#DCFCE7" if ok else "#E5E7EB", text_color="#166534" if ok else "#4B5563").pack(side="left", padx=(0, 6))
+
+        self._timeline(body, info, title, line)
 
         title("ตรวจก่อนดำเนินการ")
         for ok, text in checks_of(r, info):

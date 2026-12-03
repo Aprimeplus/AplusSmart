@@ -76,11 +76,35 @@ def needs_reason(changes):
     return any(field.endswith(("_date", "_time")) and old is not None for field, old, _new in changes)
 
 
-def latest_pickup(items):
-    """(C ที่ช้าที่สุดของรายการทั้งหมด หรือ None, จำนวนรายการที่ยังไม่มี C) — วันของพร้อมทั้ง SO"""
-    pairs = [(clean(i)["pickup_date"], clean(i)["pickup_time"] or "") for i in items]
+def latest_pickup(items, prefix="pickup"):
+    """(C ที่ช้าที่สุดของรายการทั้งหมด หรือ None, จำนวนรายการที่ยังไม่มี C) — วันของพร้อมทั้ง SO
+    prefix="ready" ใช้หา B ที่ช้าที่สุดแบบเดียวกัน"""
+    pairs = [(clean(i)[f"{prefix}_date"], clean(i)[f"{prefix}_time"] or "") for i in items]
     known = [p for p in pairs if p[0]]
     return (max(known) if known else None), len(pairs) - len(known)
+
+
+def lateness(requested_date, requested_time, flex_days, pickup, missing=0):
+    """เทียบ C กับ A → (ระดับ "late" / "tight" / "ok" / "unknown", ข้อความ) ; ไม่มี A = None
+    pickup = ("YYYY-MM-DD", "HH:MM" หรือ "") ของรายการที่รับช้าที่สุด ; missing = จำนวนรายการที่ยังไม่ลง C"""
+    if _blank(requested_date):
+        return None
+    if not pickup:
+        return "unknown", "ยังไม่มีวันรับของ จึงยังบอกไม่ได้ว่าทันหรือไม่"
+    flex = 0 if _blank(flex_days) else int(flex_days)
+    days = (date.fromisoformat(pickup[0]) - pd.Timestamp(requested_date).date()).days
+    time = requested_time if isinstance(requested_time, str) else ""
+    if days > flex:
+        return "late", f"รับของช้ากว่าวันที่ลูกค้าต้องการ {days} วัน" + (f" (เลื่อนได้ {flex} วัน)" if flex else "")
+    if days > 0:
+        return "tight", f"รับของช้ากว่าวันที่ลูกค้าต้องการ {days} วัน ยังอยู่ในช่วงที่เลื่อนได้ {flex} วัน"
+    if days == 0 and time and pickup[1] and pickup[1] > time:
+        return ("tight" if flex else "late"), f"รับของ {pickup[1]} น. หลังเวลาที่ลูกค้าต้องการ ({time} น.) ในวันเดียวกัน"
+    if missing:                    # รายการที่รู้แล้วยังทัน แต่ที่เหลืออาจช้า
+        return "unknown", f"ยังไม่ลงวันรับของ {missing} รายการ จึงยังสรุปไม่ได้"
+    if days == 0:
+        return "tight", "รับของวันเดียวกับที่ลูกค้าต้องการ เวลาส่งกระชั้น"
+    return "ok", f"รับของก่อนวันที่ลูกค้าต้องการ {-days} วัน"
 
 
 def th_date(value, time=None):
@@ -131,6 +155,17 @@ def load(app_container, po_id):
             mine = _items(cur, "p.id = %s", (int(po_id),))
             so = mine[0]["so_number"] if mine else None
             return mine, (_items(cur, "p.so_number = %s", (so,)) if so else mine)
+    finally:
+        conn.rollback()
+        app_container.release_connection(conn)
+
+
+def load_so(app_container, so_number):
+    """รายการ MT ของทุก PO ใน SO พร้อมวัน B/C"""
+    conn = app_container.get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            return _items(cur, "p.so_number = %s", (str(so_number),))
     finally:
         conn.rollback()
         app_container.release_connection(conn)
