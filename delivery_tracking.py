@@ -1,0 +1,651 @@
+"""แท็บ "ติดตามส่งของ" — ข้อมูลชุดเดียว 2 มุมมอง
+
+มุมเซลส์   : ตาม SO (วันส่งลูกค้า เทียบกับวันรับของช้าที่สุด) + ปุ่มเลื่อนวันส่ง
+มุมจัดซื้อ : ตามซัพ (เฉพาะรายการสั่งผลิต MT) ดับเบิลคลิกเพื่ออัปเดต B/C
+
+จัดซื้อเลื่อนได้แค่ B/C ; เซลส์เป็นคนเลื่อนวันส่งลูกค้า
+requested_date = วันแรกที่ตกลงกับลูกค้า (ไม่เขียนทับ) ; delivery_date / date_to_customer = วันส่งล่าสุด
+"""
+import re
+import tkinter as tk
+from datetime import date, datetime, timedelta
+from tkinter import messagebox
+
+import pandas as pd
+import psycopg2.extras
+from customtkinter import CTkToplevel, CTkFrame, CTkLabel, CTkButton, CTkEntry, CTkFont, CTkCheckBox
+
+import po_delivery
+from canvas_board import BoardCanvas, clean_text
+from custom_widgets import DateSelector
+
+SALE, SALES_MANAGER = "Sale", "Sales Manager"
+CLOSED_STATUSES = ("Paid", "Cancelled", "HR Verified")
+OLD_DAYS = 14                  # ยังไม่มีวันส่งจริง (E) จึงซ่อน SO ที่เลยวันส่งมานานแล้ว
+LEVEL_ORDER = {"late": 0, "tight": 1, "unknown": 2, None: 3, "ok": 4}
+
+
+# ----------------------------------------------------------------------------- ฟังก์ชันล้วน (มีเทสต์)
+def _day(value):
+    return None if value is None or pd.isna(value) or value == "" else pd.Timestamp(value).date()
+
+
+def _text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def current_terms(row):
+    """(วันส่งล่าสุด, เวลา, จำนวนวันที่เลื่อนได้) — เลื่อนวันแล้วถือเป็นวันยืนยัน ไม่มีช่วงยืดหยุ่น"""
+    wanted = _day(row.get("requested_date"))
+    current = _day(row.get("date_to_customer")) or _day(row.get("delivery_date")) or wanted
+    flex = row.get("requested_flex_days")
+    flex = 0 if flex is None or pd.isna(flex) or current != wanted else int(flex)
+    return current, _text(row.get("requested_time")), flex
+
+
+def so_result(row, items):
+    """(ระดับ, ข้อความ, (C ช้าที่สุด หรือ None)) ของ SO 1 ใบ ; ไม่มีรายการ MT = (None, "-", None)"""
+    if not items:
+        return None, "-", None
+    latest, missing = po_delivery.latest_pickup(items)
+    current, time, flex = current_terms(row)
+    result = po_delivery.lateness(current, time, flex, latest, missing)
+    if not result:
+        return None, "ยังไม่ระบุวันส่ง", latest
+    return result[0], _short(result[0], current, latest, missing), latest
+
+
+def _short(level, current, latest, missing):
+    days = (date.fromisoformat(latest[0]) - current).days if latest else None
+    if level == "late":
+        return f"ของมาช้า {days} วัน" if days else "ของมาหลังเวลานัด"
+    if level == "unknown":
+        return f"ยังไม่ลง C {missing} รายการ" if missing else "ยังไม่ลง C"
+    if level == "tight":
+        return f"ช้า {days} วัน (ยังเลื่อนได้)" if days > 0 else "กระชั้น (วันเดียวกัน)"
+    return "ทัน"
+
+
+def check_reschedule(old_day, old_time, new_day, new_time, reason, bill_date=None, today=None):
+    """ข้อความผิดพลาดของการเลื่อนวันส่ง (ผ่าน = None) ; วันที่เป็น date"""
+    if new_day is None:
+        return "กรุณาเลือกวันส่งใหม่ให้ครบ (วัน เดือน ปี)"
+    if new_time and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", new_time):
+        return f"เวลา '{new_time}' ไม่ถูกต้อง (ตัวอย่าง 07:00, 13:30)"
+    if (new_day, new_time or "") == (old_day, old_time or ""):
+        return "วันและเวลาเหมือนเดิม ไม่ได้เลื่อน"
+    if new_day != old_day and new_day < (today or date.today()):
+        return "วันส่งใหม่ต้องไม่ย้อนหลัง"
+    bill = _day(bill_date)
+    if bill and new_day < bill:
+        return "วันส่งใหม่ต้องไม่ก่อนวันที่เปิด SO"
+    if not (reason or "").strip():
+        return "กรุณาใส่เหตุผลที่เลื่อน"
+    return None
+
+
+def can_reschedule(role, user_key, sale_key, status):
+    """เลื่อนวันส่งได้: Sales Manager หรือเซลส์เจ้าของ SO และ SO ยังไม่ปิดงาน"""
+    if status in CLOSED_STATUSES:
+        return False
+    return role == SALES_MANAGER or (role == SALE and sale_key == user_key)
+
+
+# ----------------------------------------------------------------------------- โหลดข้อมูล
+def _read(app_container, work):
+    conn = app_container.get_connection()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            return work(cur)
+    finally:
+        conn.rollback()
+        app_container.release_connection(conn)
+
+
+_SQL_SO = """
+    SELECT DISTINCT ON (c.so_number) c.so_number, c.customer_name, c.sale_key, c.status, c.delivery_date,
+           c.date_to_customer, c.requested_date, c.requested_time, c.requested_flex_days
+    FROM commissions c WHERE c.is_active = 1 AND {where} ORDER BY c.so_number, c.id DESC
+"""
+
+
+def load_sales(app_container, sale_key=None, show_old=False, today=None):
+    """[dict] ต่อ SO ที่ยังไม่ปิดงาน ; sale_key = เห็นเฉพาะของเซลส์คนนั้น"""
+    cutoff = (today or date.today()) - timedelta(days=OLD_DAYS)
+
+    def work(cur):
+        where, params = "c.status <> ALL(%s)", [list(CLOSED_STATUSES)]
+        if sale_key:
+            where += " AND c.sale_key = %s"
+            params.append(sale_key)
+        cur.execute(_SQL_SO.format(where=where), params)
+        rows = [dict(r) for r in cur.fetchall()]
+        sos = [r["so_number"] for r in rows]
+        items = po_delivery.items_for(cur, sos)
+        cur.execute("SELECT so_number, count(*) AS n, (array_agg(old_date ORDER BY id))[1] AS first_date "
+                    "FROM so_delivery_log WHERE so_number = ANY(%s) GROUP BY so_number", (sos,))
+        history = {r["so_number"]: r for r in cur.fetchall()}
+        return rows, items, history
+
+    rows, items, history = _read(app_container, work)
+    by_so = {}
+    for item in items:
+        by_so.setdefault(item["so_number"], []).append(item)
+    out = []
+    for r in rows:
+        current, time, flex = current_terms(r)
+        if not show_old and current and current < cutoff:
+            continue
+        level, text, latest = so_result(r, by_so.get(r["so_number"]))
+        log = history.get(r["so_number"])
+        r.update(current=current, time=time, flex=flex, level=level, result=text, latest=latest,
+                 mt=len(by_so.get(r["so_number"], [])), moved=int(log["n"]) if log else 0,
+                 first=(_day(r.get("requested_date")) or (_day(log["first_date"]) if log else None)))
+        out.append(r)
+    out.sort(key=lambda r: (LEVEL_ORDER[r["level"]], r["current"] or date.max, r["so_number"]))
+    return out
+
+
+def load_purchasing(app_container):
+    """[dict] รายการ MT ของ SO ที่ยังไม่ปิดงาน พร้อมวันส่งลูกค้าล่าสุดและผลทัน/ไม่ทัน"""
+    def work(cur):
+        items = po_delivery.items_for(cur)
+        sos = list({i["so_number"] for i in items})
+        cur.execute(_SQL_SO.format(where="c.so_number = ANY(%s)"), (sos,))
+        return items, {r["so_number"]: dict(r) for r in cur.fetchall()}
+
+    items, sales = _read(app_container, work)
+    out = []
+    for item in items:
+        so = sales.get(item["so_number"])
+        if so is None or so["status"] == "Cancelled":
+            continue
+        current, time, flex = current_terms(so)
+        values = po_delivery.clean(item)
+        pickup = (values["pickup_date"], values["pickup_time"] or "") if values["pickup_date"] else None
+        result = po_delivery.lateness(current, time, flex, pickup)
+        level = result[0] if result else None
+        item.update(values=values, current=current, time=time, level=level,
+                    result=_short(level, current, pickup, 0) if level else "-",
+                    sale_key=so["sale_key"], customer_name=so["customer_name"])
+        out.append(item)
+    return out
+
+
+def history_rows(app_container, so_number):
+    def work(cur):
+        cur.execute("SELECT * FROM so_delivery_log WHERE so_number = %s ORDER BY id", (so_number,))
+        return [dict(r) for r in cur.fetchall()]
+    return _read(app_container, work)
+
+
+# ----------------------------------------------------------------------------- บันทึก
+def log_change(cur, so_number, old_day, new_day, old_time, new_time, reason, user_key):
+    """ประวัติ 1 ครั้ง + แจ้งจัดซื้อเจ้าของ PO ที่มีของสั่งผลิตใน SO นี้ — ผู้เรียกเป็นคน commit"""
+    cur.execute("INSERT INTO so_delivery_log (so_number, old_date, new_date, old_time, new_time, reason, changed_by) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (so_number, old_day, new_day, old_time or None, new_time or None, reason, user_key))
+    message = (f"เลื่อนวันส่ง {so_number}: {po_delivery.th_date(old_day, old_time or None)} → "
+               f"{po_delivery.th_date(new_day, new_time or None)} ({reason[:80]})")
+    cur.execute("""
+        INSERT INTO notifications (user_key_to_notify, message, is_read, related_po_id)
+        SELECT DISTINCT ON (p.user_key) p.user_key, %s, FALSE, p.id
+        FROM purchase_orders p JOIN purchase_order_items i ON i.purchase_order_id = p.id
+        WHERE p.so_number = %s AND UPPER(TRIM(i.status)) = 'MT' AND COALESCE(p.user_key, '') NOT IN ('', %s)
+          AND p.status NOT IN ('Cancelled', 'Cancelled by PU', 'Rejected', 'Rejected by SM')
+        ORDER BY p.user_key, p.id
+    """, (message, so_number, user_key or ""))
+
+
+def reschedule(cur, so_number, new_day, new_time, reason, user_key, role, today=None):
+    """เลื่อนวันส่งลูกค้า (ไม่แตะวันแรกที่ตกลง และไม่ย้ายรอบค่าคอม) — ผู้เรียกเป็นคน commit
+    cur ต้องคืนแถวแบบ dict ; ผิดกติกา = ValueError"""
+    sql = ("SELECT id, status, sale_key, bill_date, delivery_date, date_to_customer, requested_date, requested_time "
+           "FROM commissions WHERE so_number = %s AND is_active = 1 ORDER BY id DESC FOR UPDATE")
+    cur.execute(sql, (so_number,))
+    rows = [dict(r) for r in cur.fetchall()]
+    if not rows:
+        raise ValueError(f"ไม่พบ SO {so_number}")
+    head = rows[0]
+    if not can_reschedule(role, user_key, head["sale_key"], None):
+        raise ValueError("เลื่อนวันส่งได้เฉพาะเซลส์เจ้าของ SO หรือ Sales Manager")
+    if head["status"] in CLOSED_STATUSES:
+        raise ValueError("SO นี้ปิดงานแล้ว เลื่อนวันส่งไม่ได้")
+    old_day, old_time, _flex = current_terms(head)
+    new_time, reason = (new_time or "").strip(), (reason or "").strip()
+    error = check_reschedule(old_day, old_time, new_day, new_time, reason, head["bill_date"], today)
+    if error:
+        raise ValueError(error)
+    before = {r["id"]: r["status"] for r in rows}
+    cur.execute("UPDATE commissions SET delivery_date = %s, date_to_customer = %s, requested_time = %s "
+                "WHERE so_number = %s AND is_active = 1 RETURNING id, status",
+                (new_day, new_day, new_time or None, so_number))
+    # trigger ในฐานข้อมูลอาจเปลี่ยนสถานะเมื่อแถวถูก UPDATE (SO ที่ไม่มีผู้อนุมัติ) — ห้ามให้การเลื่อนวันทำสถานะเปลี่ยน
+    if any(r["status"] != before.get(r["id"]) for r in cur.fetchall()):
+        raise ValueError("เลื่อนไม่ได้: ระบบจะเปลี่ยนสถานะ SO ใบนี้กลับไปรอ Sales Manager อนุมัติ กรุณาแจ้งผู้ดูแลระบบ")
+    log_change(cur, so_number, old_day, new_day, old_time, new_time, reason, user_key)
+
+
+# ----------------------------------------------------------------------------- หน้าจอ
+MAX_CARDS = 120
+LEVEL_STYLE = {   # (แถบซ้าย, พื้นป้าย, ตัวอักษร)
+    "late": ("#DC2626", "#FEE2E2", "#B91C1C"), "tight": ("#F59E0B", "#FEF3C7", "#92400E"),
+    "ok": ("#16A34A", "#DCFCE7", "#166534"), "unknown": ("#9CA3AF", "#E5E7EB", "#4B5563"),
+    None: ("#CBD5E1", "#F3F4F6", "#6B7280")}
+
+
+def days_left(current, today=None):
+    return None if current is None else (current - (today or date.today())).days
+
+
+def days_text(n):
+    if n is None:
+        return "ยังไม่ระบุวันส่ง"
+    if n < 0:
+        return f"เลยมา {-n} วัน"
+    return {0: "วันนี้", 1: "พรุ่งนี้"}.get(n, f"อีก {n} วัน")
+
+
+SALES_GROUPS = (("past", "เลยวันส่งแล้ว"), ("week", "ต้องส่งใน 7 วัน"), ("later", "หลังจากนั้น"), ("none", "ยังไม่ระบุวันส่ง"))
+
+
+def sales_group(row, today=None):
+    n = days_left(row["current"], today)
+    if n is None:
+        return "none"
+    return "past" if n < 0 else "week" if n <= 7 else "later"
+
+
+SALES_TILES = (   # (คีย์, ชื่อ, สีตัวเลข, เงื่อนไข)
+    ("all", "SO ที่ยังไม่ปิดงาน", "#111827", lambda r, t: True),
+    ("past", "เลยวันส่งแล้ว", "#B91C1C", lambda r, t: sales_group(r, t) == "past"),
+    ("week", "ต้องส่งใน 7 วัน", "#B45309", lambda r, t: sales_group(r, t) == "week"),
+    ("late", "ของมาไม่ทัน", "#B91C1C", lambda r, t: r["level"] == "late"),
+    ("moved", "เคยเลื่อนวัน", "#1D4ED8", lambda r, t: r["moved"] > 0),
+)
+PU_TILES = (
+    ("all", "รายการที่รอของ", "#111827", lambda r: True),
+    ("late", "ช้ากว่าวันส่งลูกค้า", "#B91C1C", lambda r: r["level"] == "late"),
+    ("noc", "ยังไม่ลงวันรับของ", "#B45309", lambda r: not r["values"]["pickup_date"]),
+    ("supplier", "ซัพแจ้งล่าช้า", "#B91C1C", lambda r: r["values"]["supplier_status"] == "ล่าช้า"),
+)
+
+
+class _TrackingView(CTkFrame):
+    """แถบค้นหา + ตัวเลขสรุป (กดเพื่อกรอง) + กระดานการ์ด ; โหลดข้อมูลเมื่อแท็บถูกเปิดดู"""
+
+    def __init__(self, master, app_container):
+        super().__init__(master, fg_color="#F3F4F6")
+        self.app_container = app_container
+        self.rows = []
+        self.tile = "all"
+        self.error = None
+        self._loaded_at = None
+        self.top = CTkFrame(self, fg_color="transparent")
+        self.top.pack(fill="x", padx=10, pady=(8, 2))
+        self.search_var = tk.StringVar()
+        CTkLabel(self.top, text="ค้นหา:").pack(side="left", padx=(0, 6))
+        CTkEntry(self.top, textvariable=self.search_var, width=280).pack(side="left")
+        self.search_var.trace_add("write", lambda *_: self.render())
+        CTkButton(self.top, text="รีเฟรช", width=90, command=self.reload).pack(side="right")
+        self.count_lbl = CTkLabel(self.top, text="", text_color="#6B7280")
+        self.count_lbl.pack(side="right", padx=10)
+        self.board = BoardCanvas(self, on_resize=self.render)
+        self.board.pack(fill="both", expand=True, padx=4, pady=(2, 4))
+        self.bind("<Map>", self._on_shown)
+
+    def _on_shown(self, _event=None):
+        """เปิดแท็บซ้ำภายใน 5 วินาที ไม่โหลดใหม่"""
+        if self._loaded_at is None or (datetime.now() - self._loaded_at).total_seconds() > 5:
+            self.reload()
+
+    def _check(self, text, variable, command):
+        CTkCheckBox(self.top, text=text, variable=variable, command=command).pack(side="left", padx=(14, 0))
+
+    def _matches(self, *values):
+        wanted = self.search_var.get().strip().lower()
+        return not wanted or wanted in " ".join(str(v or "") for v in values).lower()
+
+    def reload(self):
+        self._loaded_at = datetime.now()
+        try:
+            self.rows = self.load()
+            self.error = None
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.rows, self.error = [], f"โหลดข้อมูลไม่สำเร็จ: {e}"
+        self.render()
+
+    def render(self):
+        bc = self.board
+        S = bc.S
+        bc.clear()
+        x, w = S(8), bc.width - S(16)
+        if self.error:
+            _, bb = bc.text(x, S(16), self.error, fill="#B91C1C", width=w)
+            bc.set_height(bb[3] + S(16))
+            return
+        bc.set_height(self.draw(x, S(6), w) + S(12))
+
+    def _tiles(self, x, y, w, tiles):
+        """tiles = [(คีย์, ชื่อ, จำนวน, สี)] กดแล้วกรอง กดซ้ำกลับเป็นทั้งหมด"""
+        bc = self.board
+        S = bc.S
+        gap = S(10)
+        tw = min((w - gap * (len(tiles) - 1)) / len(tiles), S(260))
+        for i, (key, name, count, color) in enumerate(tiles):
+            tx, tag, on = x + i * (tw + gap), f"tile_{key}", key == self.tile
+            bc.rrect(tx, y, tx + tw, y + S(74), r=S(12), fill="#EFF6FF" if on else "white",
+                     outline="#2563EB" if on else "#E5E7EB", width=2 if on else 1, tags=(tag,))
+            bc.text(tx + S(14), y + S(8), str(count), size=19, bold=True, fill=color if count else "#9CA3AF", tags=(tag,))
+            bc.text(tx + S(14), y + S(48), name, size=10, fill="#4B5563", tags=(tag,))
+            bc.tag_click(tag, lambda k=key: self._pick(k))
+        return y + S(86)
+
+    def _pick(self, key):
+        self.tile = "all" if key == self.tile else key
+        self.render()
+        self.board.canvas.yview_moveto(0)
+
+    def _button(self, right, y, text, tag, command, primary=False):
+        """ปุ่มบนการ์ด ชิดขวาที่ right ; คืนตำแหน่งขวาของปุ่มถัดไป"""
+        bc = self.board
+        S = bc.S
+        width = bc.font(10, True).measure(text) + S(26)
+        bc.rrect(right - width, y, right, y + S(30), r=S(8), fill="#D97706" if primary else "white",
+                 outline="#D97706" if primary else "#CBD5E1", tags=(tag,))
+        bc.text(right - width / 2, y + S(15), text, size=10, bold=True, fill="white" if primary else "#1F2937",
+                anchor="center", tags=(tag,))
+        bc.tag_click(tag, command)
+        return right - width - S(8)
+
+    def _one_line(self, text, width, size=10, bold=False):
+        """ตัดข้อความให้อยู่บรรทัดเดียว"""
+        lines = self.board.wrap_lines(text, self.board.font(size, bold), int(width))
+        return lines[0] + ("…" if len(lines) > 1 else "")
+
+    def _empty(self, x, y, w, title, hint):
+        bc = self.board
+        S = bc.S
+        bc.rrect(x, y, x + w, y + S(110), r=S(12), fill="white", outline="#E5E7EB")
+        bc.text(x + w / 2, y + S(30), title, size=13, bold=True, fill="#374151", anchor="n")
+        bc.text(x + w / 2, y + S(64), hint, size=10, fill="#6B7280", anchor="n")
+        return y + S(110)
+
+
+class SalesTrackingView(_TrackingView):
+    def __init__(self, master, app_container, sale_key=None):
+        super().__init__(master, app_container)
+        self.role = getattr(app_container, "current_user_role", "") or ""
+        self.sale_key = sale_key
+        self.mt_var = tk.BooleanVar(value=False)
+        self.old_var = tk.BooleanVar(value=False)
+        self._check("เฉพาะที่มีของสั่งผลิต", self.mt_var, self.render)
+        self._check(f"รวมที่เลยวันส่งเกิน {OLD_DAYS} วัน", self.old_var, self.reload)
+
+    def load(self):
+        return load_sales(self.app_container, self.sale_key, self.old_var.get())
+
+    def draw(self, x, y, w):
+        bc = self.board
+        S = bc.S
+        today = date.today()
+        rows = [r for r in self.rows
+                if (r["mt"] or not self.mt_var.get())
+                and self._matches(r["so_number"], r.get("customer_name"), r.get("sale_key"))]
+        y = self._tiles(x, y, w, [(k, n, sum(f(r, today) for r in rows), c) for k, n, c, f in SALES_TILES])
+        test = next(f for k, _n, _c, f in SALES_TILES if k == self.tile)
+        shown = [r for r in rows if test(r, today)]
+        shown.sort(key=lambda r: (r["current"] or date.max, r["so_number"]))
+        self.count_lbl.configure(text=f"แสดง {len(shown)} ใบ")
+        if not shown:
+            return self._empty(x, y, w, "ไม่มี SO ในรายการนี้", "ลองกดตัวเลขสรุปอีกครั้งเพื่อดูทั้งหมด หรือลบคำค้นหา")
+        drawn = 0
+        for key, title in SALES_GROUPS:
+            group = [r for r in shown if sales_group(r, today) == key]
+            if not group or drawn >= MAX_CARDS:
+                continue
+            bc.text(x + S(4), y + S(4), f"{title}  ({len(group)})", size=12, bold=True,
+                    fill="#B91C1C" if key == "past" else "#111827")
+            y += S(32)
+            for r in group[:MAX_CARDS - drawn]:
+                y = self._card(x, y, w, r, today)
+                drawn += 1
+        if drawn < len(shown):
+            bc.text(x + w / 2, y + S(4), f"และอีก {len(shown) - drawn} ใบ — พิมพ์ค้นหาหรือกดตัวเลขสรุปเพื่อกรอง",
+                    size=10, fill="#6B7280", anchor="n")
+            y += S(30)
+        return y
+
+    def _card(self, x, y, w, r, today):
+        import so_overview                  # import ตอนใช้ กันวนกัน
+        bc = self.board
+        S = bc.S
+        so = r["so_number"]
+        n = days_left(r["current"], today)
+        stripe, back, fore = LEVEL_STYLE[r["level"]]
+        height = S(68)
+        tag = f"so_{so}"
+        bc.rrect(x, y, x + w, y + height, r=S(10), fill="white", outline="#E5E7EB", tags=(tag,))
+        bc.rect(x + S(2), y + S(10), x + S(7), y + height - S(10), fill=stripe, tags=(tag,))
+        # วันส่ง
+        bc.text(x + S(20), y + S(9), po_delivery.th_date(r["current"]), size=14, bold=True, tags=(tag,))
+        bc.text(x + S(20), y + S(40), days_text(n) + (f" · {r['time']} น." if r["time"] else ""), size=9, bold=True,
+                fill="#B91C1C" if n is not None and n < 0 else "#B45309" if n is not None and n <= 7 else "#6B7280", tags=(tag,))
+        # SO / ลูกค้า
+        cx, cw = x + w * 0.12, w * 0.27
+        bc.text(cx, y + S(11), so, size=11, bold=True, tags=(tag,))
+        customer = clean_text(r.get("customer_name")) or "-"
+        if self.sale_key is None:
+            customer += f"  ·  เซลส์ {r.get('sale_key') or '-'}"
+        bc.text(cx, y + S(40), self._one_line(customer, cw, 9), size=9, fill="#6B7280", tags=(tag,))
+        # สถานะงาน / การเลื่อน
+        sx = x + w * 0.41
+        bc.text(sx, y + S(11), so_overview.STATUS_TH.get(r["status"], r["status"] or "-"), size=10, fill="#374151", tags=(tag,))
+        if r["moved"]:
+            note, color = f"เลื่อนแล้ว {r['moved']} ครั้ง · วันแรก {po_delivery.th_date(r['first'])}", "#1D4ED8"
+        elif r.get("requested_date") is not None:
+            note, color = ("ต้องตรงวัน" if not r["flex"] else f"เลื่อนได้ {r['flex']} วัน"), "#6B7280"
+        else:
+            note, color = "", "#6B7280"
+        bc.text(sx, y + S(40), note, size=9, fill=color, tags=(tag,))
+        # ของสั่งผลิต
+        mx = x + w * 0.60
+        if r["mt"]:
+            latest = po_delivery.th_date(r["latest"][0], r["latest"][1] or None) if r["latest"] else "ยังไม่ลง"
+            bc.text(mx, y + S(11), f"ของเข้า (C): {latest}", size=10, tags=(tag,))
+            bc.badge(mx, y + S(37), r["result"], back, fore, size=9, tags=(tag,))
+        else:
+            bc.text(mx, y + S(25), "ไม่มีของสั่งผลิต", size=9, fill="#9CA3AF", tags=(tag,))
+        bc.tag_click(tag, lambda: self._detail(r))
+        right = x + w - S(14)
+        if can_reschedule(self.role, self.app_container.current_user_key, r.get("sale_key"), r["status"]):
+            right = self._button(right, y + S(19), "เลื่อนวันส่ง", f"move_{so}", lambda: self._reschedule(r), primary=True)
+        if r["moved"]:
+            self._button(right, y + S(19), "ประวัติ", f"log_{so}", lambda: self._history(r))
+        return y + height + S(8)
+
+    def _detail(self, row):
+        import so_overview                  # import ตอนใช้ กันวนกัน
+        so_overview.SODetailWindow(self, self.app_container, row["so_number"], on_change=self.reload)
+
+    def _reschedule(self, row):
+        RescheduleWindow(self.winfo_toplevel(), self.app_container, row, on_saved=self.reload)
+
+    def _history(self, row):
+        parent = self.winfo_toplevel()
+        try:
+            logs = history_rows(self.app_container, row["so_number"])
+        except Exception as e:
+            messagebox.showerror("Error", f"โหลดประวัติไม่สำเร็จ: {e}", parent=parent)
+            return
+        lines = [f"{h['changed_at']:%d/%m %H:%M} โดย {h['changed_by'] or '-'}\n"
+                 f"   {po_delivery.th_date(h['old_date'], h['old_time'])} → "
+                 f"{po_delivery.th_date(h['new_date'], h['new_time'])}\n   เหตุผล: {h['reason'] or '-'}" for h in logs]
+        messagebox.showinfo(f"ประวัติการเลื่อน {row['so_number']}",
+                            "\n\n".join(lines[-8:]) or "ยังไม่เคยเลื่อน", parent=parent)
+
+
+class PurchasingTrackingView(_TrackingView):
+    def __init__(self, master, app_container):
+        super().__init__(master, app_container)
+        self.mine_var = tk.BooleanVar(value=False)
+        self.done_var = tk.BooleanVar(value=False)
+        self._check("เฉพาะ PO ของฉัน", self.mine_var, self.render)
+        self._check("รวมที่รับของแล้ว", self.done_var, self.render)
+
+    def load(self):
+        return load_purchasing(self.app_container)
+
+    def draw(self, x, y, w):
+        bc = self.board
+        S = bc.S
+        user = getattr(self.app_container, "current_user_key", None)
+        rows = [r for r in self.rows
+                if (not self.mine_var.get() or r.get("po_user") == user)
+                and (self.done_var.get() or r["values"]["supplier_status"] != "รับของแล้ว")
+                and self._matches(r.get("supplier_name"), r["po_number"], r["so_number"], r.get("product_code"),
+                                  r.get("product_name"), r.get("customer_name"))]
+        y = self._tiles(x, y, w, [(k, n, sum(f(r) for r in rows), c) for k, n, c, f in PU_TILES])
+        test = next(f for k, _n, _c, f in PU_TILES if k == self.tile)
+        groups = {}
+        for r in filter(test, rows):
+            groups.setdefault(clean_text(r.get("supplier_name")) or "(ไม่ระบุซัพ)", []).append(r)
+        total = sum(map(len, groups.values()))
+        self.count_lbl.configure(text=f"{total} รายการ · {len(groups)} ซัพ")
+        if not groups:
+            return self._empty(x, y, w, "ยังไม่มีสินค้าสั่งผลิตในรายการนี้",
+                               "รายการจะขึ้นเมื่อบันทึก PO ที่ตั้งสถานะสินค้าเป็น MT")
+        order = lambda r: (LEVEL_ORDER[r["level"]], r["current"] or date.max)
+        drawn = 0
+        for supplier, items in sorted(groups.items(), key=lambda g: (min(map(order, g[1])), g[0])):
+            if drawn >= MAX_CARDS:
+                bc.text(x + w / 2, y + S(4), f"และอีก {total - drawn} รายการ — พิมพ์ค้นหาเพื่อกรอง",
+                        size=10, fill="#6B7280", anchor="n")
+                return y + S(30)
+            late = sum(r["level"] == "late" for r in items)
+            bg = bc.rrect(x, y, x + w, y + 10, r=S(12), fill="white", outline="#E5E7EB")
+            bc.text(x + S(16), y + S(12), supplier, size=13, bold=True)
+            bc.badge(x + w - S(16), y + S(12), f"{len(items)} รายการ" + (f" · ช้า {late}" if late else ""),
+                     "#FEE2E2" if late else "#EEF2FF", "#B91C1C" if late else "#1E3A8A", anchor="ne")
+            cy = y + S(44)
+            for r in sorted(items, key=order):
+                cy = self._row(x, cy, w, r, drawn)
+                drawn += 1
+            bc.set_rrect(bg, x, y, x + w, cy + S(6), r=S(12))
+            y = cy + S(16)
+        return y
+
+    def _row(self, x, y, w, r, index):
+        bc = self.board
+        S = bc.S
+        v = r["values"]
+        stripe, back, fore = LEVEL_STYLE[r["level"]]
+        height, tag = S(62), f"item_{index}"
+        bc.line(x + S(12), y, x + w - S(12), y)
+        bc.rect(x + S(12), y + S(10), x + S(17), y + height - S(10), fill=stripe, tags=(tag,))
+        name = f"{r.get('product_code') or '-'}  {clean_text(r.get('product_name')) or ''}  × {r['quantity']:,.0f}"
+        bc.text(x + S(28), y + S(10), self._one_line(name, w * 0.30, 10, True), size=10, bold=True, tags=(tag,))
+        ref = f"{r['po_number']} · {r['so_number']} · เซลส์ {r.get('sale_key') or '-'}"
+        bc.text(x + S(28), y + S(36), self._one_line(ref, w * 0.30, 9), size=9, fill="#6B7280", tags=(tag,))
+        for fraction, head, value in ((0.34, "ผลิตเสร็จ (B)", po_delivery.th_date(v["ready_date"], v["ready_time"])),
+                                      (0.45, "รับของ (C)", po_delivery.th_date(v["pickup_date"], v["pickup_time"])),
+                                      (0.56, "ส่งลูกค้า", po_delivery.th_date(r["current"], r["time"] or None))):
+            bc.text(x + w * fraction, y + S(10), head, size=9, fill="#6B7280", tags=(tag,))
+            bc.text(x + w * fraction, y + S(32), value, size=11, bold=value != "-", tags=(tag,))
+        bc.text(x + w * 0.68, y + S(10), v["supplier_status"] or "ยังไม่มีสถานะ", size=10,
+                fill="#B91C1C" if v["supplier_status"] == "ล่าช้า" else "#374151", tags=(tag,))
+        if r["level"]:
+            bc.badge(x + w * 0.68, y + S(33), r["result"], back, fore, size=9, tags=(tag,))
+        bc.tag_click(tag, lambda: self._open(r["po_id"]))
+        self._button(x + w - S(16), y + S(16), "อัปเดตวัน", f"edit_{index}", lambda: self._open(r["po_id"]), primary=True)
+        return y + height
+
+    def _open(self, po_id):
+        window = po_delivery.DeliveryUpdateWindow(self.winfo_toplevel(), self.app_container, po_id)
+
+        def closed(e):
+            if e.widget is window and self.winfo_exists():
+                self.after(100, self.reload)
+        window.bind("<Destroy>", closed, add="+")
+
+
+class RescheduleWindow(CTkToplevel):
+    def __init__(self, master, app_container, row, on_saved=None):
+        super().__init__(master)
+        self.app_container, self.row, self.on_saved = app_container, row, on_saved
+        self.title(f"เลื่อนวันส่ง {row['so_number']}")
+        self.geometry("620x360")
+        self.transient(master)
+        body = CTkFrame(self)
+        body.pack(fill="both", expand=True, padx=12, pady=12)
+        body.grid_columnconfigure(1, weight=1)
+
+        CTkLabel(body, text=f"{row['so_number']} · {clean_text(row.get('customer_name')) or '-'}",
+                 font=CTkFont(size=15, weight="bold"), wraplength=570, justify="left").grid(
+            row=0, column=0, columnspan=2, padx=12, pady=(10, 4), sticky="w")
+        info = f"วันส่งตอนนี้: {po_delivery.th_date(row['current'], row['time'] or None)}"
+        if row["latest"]:
+            info += f"   ·   ของมาช้าสุด (C): {po_delivery.th_date(row['latest'][0], row['latest'][1] or None)}"
+        CTkLabel(body, text=info, text_color="#B45309").grid(row=1, column=0, columnspan=2, padx=12, sticky="w")
+
+        CTkLabel(body, text="วันส่งใหม่:").grid(row=2, column=0, padx=12, pady=8, sticky="w")
+        self.date_selector = DateSelector(body, allow_empty=True)
+        self.date_selector.grid(row=2, column=1, sticky="w", pady=8)
+        if row["current"]:
+            self.date_selector.set_date(datetime.combine(row["current"], datetime.min.time()))
+
+        CTkLabel(body, text="เวลา:").grid(row=3, column=0, padx=12, pady=4, sticky="w")
+        self.time_var = tk.StringVar(value=row["time"])
+        entry = CTkEntry(body, textvariable=self.time_var, width=80, justify="center")
+        entry.grid(row=3, column=1, sticky="w", pady=4)
+        for event in ("<FocusOut>", "<Return>"):
+            entry.bind(event, lambda _e: self.time_var.set(po_delivery._normalize_time(self.time_var.get())))
+
+        CTkLabel(body, text="เหตุผล: *").grid(row=4, column=0, padx=12, pady=8, sticky="w")
+        self.reason_entry = CTkEntry(body, width=420, placeholder_text="เช่น ซัพผลิตช้า / ลูกค้าขอเลื่อน")
+        self.reason_entry.grid(row=4, column=1, sticky="w", pady=8)
+        CTkLabel(body, text="กรุณายืนยันกับลูกค้าก่อน · รอบค่าคอมไม่เปลี่ยนตาม", text_color="#6B7280",
+                 font=CTkFont(size=12)).grid(row=5, column=0, columnspan=2, padx=12, sticky="w")
+
+        bottom = CTkFrame(self, fg_color="transparent")
+        bottom.pack(fill="x", padx=12, pady=(0, 12))
+        CTkButton(bottom, text="ปิด", width=90, fg_color="gray", command=self.destroy).pack(side="right")
+        CTkButton(bottom, text="💾 บันทึกการเลื่อน", width=160, fg_color="#16A34A", hover_color="#15803D",
+                  command=self._save).pack(side="right", padx=8)
+        self.after(150, self._focus)
+
+    def _focus(self):
+        if self.winfo_exists():
+            self.lift()
+            self.focus_force()
+            self.grab_set()
+
+    def _save(self):
+        if self.date_selector.is_partial():
+            messagebox.showwarning("ข้อมูลไม่ครบ", "กรุณาเลือกวันส่งใหม่ให้ครบ (วัน เดือน ปี)", parent=self)
+            return
+        new_day = _day(self.date_selector.get_date())
+        new_time = po_delivery._normalize_time(self.time_var.get())
+        conn = self.app_container.get_connection()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                reschedule(cur, self.row["so_number"], new_day, new_time, self.reason_entry.get(),
+                           self.app_container.current_user_key,
+                           getattr(self.app_container, "current_user_role", "") or "")
+            conn.commit()
+        except ValueError as e:
+            conn.rollback()
+            messagebox.showwarning("เลื่อนไม่ได้", str(e), parent=self)
+            return
+        except Exception as e:
+            conn.rollback()
+            messagebox.showerror("Error", f"บันทึกไม่สำเร็จ: {e}", parent=self)
+            return
+        finally:
+            self.app_container.release_connection(conn)
+        messagebox.showinfo("สำเร็จ", "เลื่อนวันส่งแล้ว", parent=self)
+        self.destroy()
+        if self.on_saved:
+            self.on_saved()

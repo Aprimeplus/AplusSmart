@@ -78,6 +78,11 @@ def test_delivery_changes_for_sales_manager():
     old = {"so_product_type": None, "requested_date": None, "requested_time": None, "requested_flex_days": None,
            "delivery_date": date(2026, 12, 20), "date_to_customer": date(2026, 12, 22)}
     assert so.delivery_initial(old) == ("2026-12-22", "", 0)
+    # มีวันแรกที่ตกลงไว้แล้ว: เลื่อนวันต้องไม่เขียนทับ และค่าตั้งต้นคือวันส่งล่าสุด
+    agreed = dict(old, requested_date=date(2026, 12, 18))
+    assert so.delivery_initial(agreed) == ("2026-12-22", "", 0)
+    out, err = so.delivery_changes(agreed, "", "2026-12-29", "", 0)
+    assert err is None and "requested_date" not in out and out["delivery_date"] == "2026-12-29"
     # SO เก่าที่ไม่ได้แตะช่องไหน ต้องไม่ถูกเติมค่าเอง
     assert so.delivery_changes(old, "", "2026-12-22", "", 0) == ({}, None)
     # แก้แค่เวลา ไม่ย้ายวันส่งในระบบ

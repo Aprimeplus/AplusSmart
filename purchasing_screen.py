@@ -50,6 +50,7 @@ import utils
 from post_verify_alerts import sync_so_status_after_po_save, sales_side_warning
 from paid_lock import cur_is_so_paid, cur_is_po_paid, LOCK_MSG
 import po_delivery
+from delivery_tracking import PurchasingTrackingView
 
 # 🟢 พจนานุกรมแปลสถานะเป็นภาษาไทย (เอาไว้แสดงผลบนหน้าจอ UI)
 STATUS_THAI_MAP = {
@@ -1391,6 +1392,10 @@ class PurchasingScreen(CTkFrame):
         old_tab.grid_rowconfigure(0, weight=1)
         self.daily_report = DailyReportWidget(old_tab, self.app_container)
         self.daily_report.pack(fill="both", expand=True)
+
+        if self.user_role != "Purchasing Manager":      # ผู้จัดการมีแท็บนี้ที่หน้าหลักของตัวเองแล้ว
+            self.tab_view.add("ติดตามส่งของ")
+            PurchasingTrackingView(self.tab_view.tab("ติดตามส่งของ"), self.app_container).pack(fill="both", expand=True)
 
         self.tab_view.add("เทียบราคา (Cost Benchmark)")
         benchmark_tab = self.tab_view.tab("เทียบราคา (Cost Benchmark)")

@@ -130,6 +130,7 @@ class SalesManagerScreen(CTkFrame):
         # ✅ เพิ่มแท็บ 1: รายการรออนุมัติ (เป็นหน้าแรก)
         self.approval_tab = self.tab_view.add("🗳️ รายการรออนุมัติ (SM Approval)")
         self.defer_approval_tab = self.tab_view.add("⏳ คำขอเลื่อนรอบคอมฯ (Defer)")
+        self.delivery_tab = self.tab_view.add("🚚 ติดตามส่งของ")
         # แท็บเดิม
         self.daily_report_tab = self.tab_view.add("📅 รายงานประจำวัน (SO Report)")
         self.master_tab = self.tab_view.add("🛠️ ค้นหาและจัดการ (Master)")
@@ -151,6 +152,8 @@ class SalesManagerScreen(CTkFrame):
         self._create_sla_tab(self.sla_tab)
         self._create_project_tab(self.project_tab)
         self._create_proxy_tab(self.proxy_tab)
+        from delivery_tracking import SalesTrackingView
+        SalesTrackingView(self.delivery_tab, self.app_container).pack(fill="both", expand=True)
 
         # ตั้งค่าหน้าแรกที่เปิดขึ้นมา
         self.tab_view.set("🗳️ รายการรออนุมัติ (SM Approval)")

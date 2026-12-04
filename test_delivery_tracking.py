@@ -1,0 +1,56 @@
+"""เทสต์กติกาติดตามส่งของ/เลื่อนวันส่ง — รัน: python -m pytest test_delivery_tracking.py"""
+from datetime import date
+
+import delivery_tracking as dt
+
+
+def row(**kw):
+    base = {"requested_date": date(2026, 12, 12), "date_to_customer": date(2026, 12, 12), "delivery_date": None,
+            "requested_time": "07:00", "requested_flex_days": 3}
+    return dict(base, **kw)
+
+
+def test_current_terms_drops_flex_after_reschedule():
+    assert dt.current_terms(row()) == (date(2026, 12, 12), "07:00", 3)
+    assert dt.current_terms(row(date_to_customer=date(2026, 12, 20))) == (date(2026, 12, 20), "07:00", 0)
+    assert dt.current_terms(row(requested_date=None, requested_time=None, requested_flex_days=None)) == (
+        date(2026, 12, 12), "", 0)
+
+
+def test_so_result():
+    assert dt.so_result(row(), []) == (None, "-", None)
+    assert dt.so_result(row(), [{}])[0] == "unknown"
+    assert dt.so_result(row(), [{"pickup_date": "2026-12-20"}])[:2] == ("late", "ของมาช้า 8 วัน")
+    assert dt.so_result(row(), [{"pickup_date": "2026-12-10"}])[0] == "ok"
+    # เลื่อนวันส่งออกไปแล้ว ของที่มาวันที่ 20 ก็ทัน
+    assert dt.so_result(row(date_to_customer=date(2026, 12, 22)), [{"pickup_date": "2026-12-20"}])[0] == "ok"
+
+
+def test_check_reschedule():
+    old, new, today = date(2026, 12, 12), date(2026, 12, 20), date(2026, 12, 4)
+    ok = lambda *a, **k: dt.check_reschedule(*a, today=today, **k)
+    assert ok(old, "", new, "", "ซัพช้า") is None
+    assert ok(old, "", old, "09:00", "ลูกค้าขอ") is None
+    assert ok(old, "", None, "", "x")
+    assert ok(old, "", old, "", "x")
+    assert ok(old, "", new, "25:00", "x")
+    assert ok(old, "", date(2026, 12, 1), "", "x")
+    assert ok(old, "", new, "", "  ")
+    assert ok(old, "", new, "", "x", bill_date=date(2026, 12, 25))
+
+
+def test_who_can_reschedule():
+    assert dt.can_reschedule("Sales Manager", "SM", "S1", "PO Sent")
+    assert dt.can_reschedule("Sale", "S1", "S1", "Pending PU")
+    assert not dt.can_reschedule("Sale", "S2", "S1", "PO Sent")
+    assert not dt.can_reschedule("Sale Support", "S1", "S1", "PO Sent")
+    assert not dt.can_reschedule("Purchasing Staff", "P", "S1", "PO Sent")
+    assert not dt.can_reschedule("Sales Manager", "SM", "S1", "Paid")
+
+
+def test_sales_groups_by_urgency():
+    today = date(2026, 12, 4)
+    group = lambda day: dt.sales_group({"current": day}, today)
+    assert [group(date(2026, 12, 3)), group(today), group(date(2026, 12, 11)), group(date(2026, 12, 12)), group(None)] == [
+        "past", "week", "week", "later", "none"]
+    assert dt.days_text(-3) == "เลยมา 3 วัน" and dt.days_text(1) == "พรุ่งนี้" and dt.days_text(16) == "อีก 16 วัน"

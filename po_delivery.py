@@ -95,16 +95,16 @@ def lateness(requested_date, requested_time, flex_days, pickup, missing=0):
     days = (date.fromisoformat(pickup[0]) - pd.Timestamp(requested_date).date()).days
     time = requested_time if isinstance(requested_time, str) else ""
     if days > flex:
-        return "late", f"รับของช้ากว่าวันที่ลูกค้าต้องการ {days} วัน" + (f" (เลื่อนได้ {flex} วัน)" if flex else "")
+        return "late", f"รับของช้ากว่าวันส่ง {days} วัน" + (f" (เลื่อนได้ {flex} วัน)" if flex else "")
     if days > 0:
-        return "tight", f"รับของช้ากว่าวันที่ลูกค้าต้องการ {days} วัน ยังอยู่ในช่วงที่เลื่อนได้ {flex} วัน"
+        return "tight", f"รับของช้ากว่าวันส่ง {days} วัน ยังอยู่ในช่วงที่เลื่อนได้ {flex} วัน"
     if days == 0 and time and pickup[1] and pickup[1] > time:
-        return ("tight" if flex else "late"), f"รับของ {pickup[1]} น. หลังเวลาที่ลูกค้าต้องการ ({time} น.) ในวันเดียวกัน"
+        return ("tight" if flex else "late"), f"รับของ {pickup[1]} น. หลังเวลานัดส่ง ({time} น.) ในวันเดียวกัน"
     if missing:                    # รายการที่รู้แล้วยังทัน แต่ที่เหลืออาจช้า
         return "unknown", f"ยังไม่ลงวันรับของ {missing} รายการ จึงยังสรุปไม่ได้"
     if days == 0:
-        return "tight", "รับของวันเดียวกับที่ลูกค้าต้องการ เวลาส่งกระชั้น"
-    return "ok", f"รับของก่อนวันที่ลูกค้าต้องการ {-days} วัน"
+        return "tight", "รับของวันเดียวกับวันส่ง เวลากระชั้น"
+    return "ok", f"รับของก่อนวันส่ง {-days} วัน"
 
 
 def th_date(value, time=None):
@@ -117,7 +117,7 @@ def th_date(value, time=None):
 
 # ----------------------------------------------------------------------------- โหลด / บันทึก
 _SQL_ITEMS = """
-    SELECT p.id AS po_id, p.po_number, p.so_number, p.supplier_name, i.product_code, i.product_name, i.quantity
+    SELECT p.id AS po_id, p.po_number, p.so_number, p.supplier_name, p.user_key AS po_user, i.product_code, i.product_name, i.quantity
     FROM purchase_order_items i JOIN purchase_orders p ON p.id = i.purchase_order_id
     WHERE UPPER(TRIM(i.status)) = 'MT' AND {where}
       AND p.status NOT IN ('Cancelled', 'Cancelled by PU', 'Rejected', 'Rejected by SM')
@@ -145,6 +145,36 @@ def _items(cur, where, params):
         item.update({f: row.get(f) for f in FIELDS + ("checked_at", "checked_by")})
         out.append(item)
     return out
+
+
+def items_for(cur, so_numbers=None):
+    """รายการ MT ของ SO ที่ระบุ (None = ทุกใบ) — cur ต้องคืนแถวแบบ dict"""
+    if so_numbers is None:
+        return _items(cur, "p.so_number IS NOT NULL", ())
+    return _items(cur, "p.so_number = ANY(%s)", ([str(s) for s in so_numbers],))
+
+
+def notify_sales(cur, po_id, changed, user_key):
+    """แจ้งเซลส์เจ้าของ SO เมื่อจัดซื้อเลื่อน/ลบวันที่เคยลงไว้ หรือสถานะเป็น "ล่าช้า"
+    changed = [(ชื่อรายการ, [(ช่อง, เดิม, ใหม่)])] ; ผู้เรียกเป็นคน commit"""
+    parts = []
+    for label, changes in changed:
+        moved = [f"{FIELD_TH[f]} {th_date(old) if f.endswith('_date') else old} → "
+                 f"{(th_date(new) if f.endswith('_date') else new) or '-'}"
+                 for f, old, new in changes if f.endswith(("_date", "_time")) and old is not None]
+        if any(f == "supplier_status" and new == "ล่าช้า" for f, _old, new in changes):
+            moved.append("ซัพแจ้งล่าช้า")
+        if moved:
+            parts.append(f"{label}: " + ", ".join(moved))
+    if not parts:
+        return
+    cur.execute("""
+        INSERT INTO notifications (user_key_to_notify, message, is_read, related_po_id)
+        SELECT c.sale_key, 'จัดซื้อเลื่อนวันของ ' || p.so_number || ' (' || p.po_number || ') ' || %s, FALSE, p.id
+        FROM purchase_orders p JOIN commissions c ON c.so_number = p.so_number AND c.is_active = 1
+        WHERE p.id = %s AND COALESCE(c.sale_key, '') NOT IN ('', %s)
+        ORDER BY c.id DESC LIMIT 1
+    """, (" | ".join(parts)[:300], int(po_id), user_key or ""))
 
 
 def load(app_container, po_id):
@@ -235,6 +265,7 @@ def load_saved(cur, po_id):
 def save_from_form(cur, po_id, entries, user_key):
     """บันทึกใน transaction เดียวกับ PO ; เลื่อน/ลบวันที่เคยลงไว้โดยไม่มีเหตุผล = ValueError (PO ไม่ถูกบันทึก)"""
     saved = load_saved(cur, po_id)
+    changed = []
     for e in entries:
         old = saved.get(e["item_key"], {})
         changes = diff(old, e["values"])
@@ -245,7 +276,8 @@ def save_from_form(cur, po_id, entries, user_key):
             raise ValueError(f"{label}: เปลี่ยนวันที่เคยลงไว้ ต้องใส่เหตุผลที่เลื่อน")
         item = dict(old, po_id=po_id, item_key=e["item_key"], product_code=e.get("product_code"),
                     product_name=e.get("product_name"))
-        save(cur, item, e["values"], user_key, e.get("reason") or "")
+        changed.append((label, save(cur, item, e["values"], user_key, e.get("reason") or "")))
+    notify_sales(cur, po_id, changed, user_key)
 
 
 class InlineDeliveryRow(CTkFrame):
@@ -415,8 +447,10 @@ class DeliveryUpdateWindow(CTkToplevel):
         conn = self.app_container.get_connection()
         try:
             with conn.cursor() as cur:
-                for item, values in jobs:
-                    save(cur, item, values, self.app_container.current_user_key, reason)
+                changed = [(item.get("product_code") or item.get("product_name"),
+                            save(cur, item, values, self.app_container.current_user_key, reason))
+                           for item, values in jobs]
+                notify_sales(cur, self.po_id, changed, self.app_container.current_user_key)
             conn.commit()
         except Exception as e:
             conn.rollback()

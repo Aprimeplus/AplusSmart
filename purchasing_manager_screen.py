@@ -314,6 +314,9 @@ class SOPendingDetailWindow(CTkToplevel):
         po_id_to_view = str(iid_to_view).split('-')[0]
         self.app_container.show_purchase_detail_window(po_id_to_view)
 
+from delivery_tracking import PurchasingTrackingView
+
+
 class PurchasingManagerScreen(CTkFrame):
     def __init__(self, master, app_container, user_key=None, user_name=None, user_role=None):
         super().__init__(master, corner_radius=0, fg_color=app_container.THEME["purchasing"]["bg"])
@@ -363,6 +366,10 @@ class PurchasingManagerScreen(CTkFrame):
         self.ssl_tab.grid_rowconfigure(0, weight=1)
         # --- END ---
 
+
+        # --- ติดตามส่งของ: สินค้าสั่งผลิต (MT) ตามซัพ ---
+        delivery_tab = self.tab_view.add("🚚 ติดตามส่งของ")
+        PurchasingTrackingView(delivery_tab, app_container=self.app_container).pack(fill="both", expand=True)
 
         # --- Rejection Dashboard Tab ---
         self.rejection_dashboard_tab = self.tab_view.add("📊 สถิติการตีกลับ")

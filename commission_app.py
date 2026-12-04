@@ -1485,6 +1485,7 @@ class CommissionApp(CTkFrame):
 
         # สร้าง 2 แท็บ
         self.tab_form = self.main_tabview.add("📝 สร้าง/แก้ไข Sales Order")
+        self.tab_delivery = self.main_tabview.add("🚚 ติดตามส่งของ")      # ติดกับแท็บสร้าง SO
         self.tab_project = self.main_tabview.add("📁 โครงการ")
         self.tab_report = self.main_tabview.add("📊 รายงานประจำวัน (Daily Report)")
         self.tab_outstanding = self.main_tabview.add("💸 ยอดค้างชำระ")
@@ -1562,6 +1563,10 @@ class CommissionApp(CTkFrame):
             sale_key_filter=filter_key  # 🟢 เปลี่ยนมาใช้ตัวแปรที่เช็คสิทธิ์แล้ว
         )
         self.daily_report_view.pack(fill="both", expand=True)
+
+        from delivery_tracking import SalesTrackingView
+        SalesTrackingView(self.tab_delivery, self.app_container,
+                          sale_key=self.sale_key if current_role == 'sale' else None).pack(fill="both", expand=True)
 
         self.outstanding_view = OutstandingDashboardTab(
             self.tab_outstanding,

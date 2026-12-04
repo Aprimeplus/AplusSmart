@@ -12,13 +12,14 @@ import numpy as np
 
 # --- CustomTkinter Imports (กู้คืนส่วนนี้ที่หายไป) ---
 from customtkinter import (
-    CTkToplevel, CTkTextbox, CTkScrollableFrame, CTkLabel, CTkFont, 
+    CTkToplevel, CTkInputDialog, CTkTextbox, CTkScrollableFrame, CTkLabel, CTkFont, 
     CTkFrame, CTkButton, CTkEntry, CTkRadioButton, CTkOptionMenu, CTkTabview,
     CTkCheckBox 
 )
 
 import utils
 import so_overview
+import delivery_tracking
 import po_delivery
 from post_verify_alerts import po_snapshot, record_po_edit_if_changed, SALES_SIDE_STATUSES
 from paid_lock import is_po_paid, is_commission_paid, warn_locked
@@ -3700,6 +3701,19 @@ class SOPopupWindow(CTkToplevel):
             messagebox.showwarning("ข้อมูลไม่ถูกต้อง", terms_error, parent=self)
             return
         updated_data.update(terms)
+
+        # เลื่อนวัน/เวลาส่งที่เคยตกลงไว้แล้ว → ต้องใส่เหตุผล เก็บประวัติ และแจ้งจัดซื้อ
+        reschedule_log = None
+        old_day, old_time, _flex = so_overview.delivery_initial(self.delivery_info)
+        new_day = terms.get("delivery_date", old_day)
+        new_time = (terms["requested_time"] or "") if "requested_time" in terms else old_time
+        if terms and old_day and (new_day != old_day or (old_time and new_time != old_time)):
+            reason = (CTkInputDialog(title="เหตุผลที่เลื่อนวันส่ง",
+                                     text="มีการเลื่อนวัน/เวลาส่ง กรุณาใส่เหตุผล").get_input() or "").strip()
+            if not reason:
+                messagebox.showwarning("ต้องใส่เหตุผล", "ยังไม่ได้บันทึก: การเลื่อนวันส่งต้องมีเหตุผล", parent=self)
+                return
+            reschedule_log = (old_day, new_day, old_time, new_time, reason)
         terms_note = "".join(f" | {k}: {self.delivery_info.get(k)} → {v}" for k, v in terms.items())
 
         # =====================================================================
@@ -3727,6 +3741,11 @@ class SOPopupWindow(CTkToplevel):
                         INSERT INTO audit_log (action, table_name, record_id, user_info, changes, timestamp)
                         VALUES (%s, %s, %s, %s, %s, NOW())
                     """, ('Edit SO (Fix Cash Calc)', 'commissions', so_id, self.app_container.current_user_key, "Saved with corrected calculations" + terms_note))
+
+                    if reschedule_log:
+                        cursor.execute("SELECT so_number FROM commissions WHERE id = %s", (so_id,))
+                        delivery_tracking.log_change(cursor, cursor.fetchone()[0], *reschedule_log,
+                                                     self.app_container.current_user_key)
 
             conn.commit()
             success = True 

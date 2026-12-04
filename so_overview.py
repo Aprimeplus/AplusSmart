@@ -12,6 +12,7 @@ import pandas as pd
 from customtkinter import CTkToplevel, CTkFrame, CTkLabel, CTkButton, CTkEntry, CTkFont, CTkScrollableFrame
 
 import daily_report_sales as drs
+import delivery_tracking
 import po_delivery
 from canvas_board import clean_text
 from daily_report_purchasing import _d_label, UNASSIGNED
@@ -128,7 +129,7 @@ def _day(value):
 def delivery_initial(loaded):
     """ค่าตั้งต้นของช่องกำหนดวันส่งในหน้าแก้ SO: (วันที่ "YYYY-MM-DD" / None, เวลา, จำนวนวันที่เลื่อนได้)
     SO เก่าที่ไม่มีวันที่ลูกค้าต้องการ ใช้วันส่งเดิมในระบบ"""
-    day = next((d for d in (_day(loaded.get(k)) for k in ("requested_date", "date_to_customer", "delivery_date")) if d), None)
+    day = next((d for d in (_day(loaded.get(k)) for k in ("date_to_customer", "delivery_date", "requested_date")) if d), None)
     time = loaded.get("requested_time")
     flex = loaded.get("requested_flex_days")
     return (day.isoformat() if day else None, time.strip() if isinstance(time, str) else "",
@@ -155,7 +156,9 @@ def delivery_changes(loaded, so_type, day, time, flex, bill_date=None):
     bill = _day(bill_date)
     if bill and day < bill.isoformat():
         return {}, "วันที่ลูกค้าต้องการต้องไม่ก่อนวันที่เปิด SO"
-    out.update(requested_date=day, requested_time=time or None, requested_flex_days=flex)
+    out.update(requested_time=time or None, requested_flex_days=flex)
+    if _day(loaded.get("requested_date")) is None:      # วันแรกที่ตกลงกับลูกค้า ลงครั้งเดียว ไม่เขียนทับ
+        out["requested_date"] = day
     if day != old_day:                      # เปลี่ยนวันจริง → วันส่งในระบบตามไปด้วย (เหมือนหน้าสร้าง SO)
         out.update(delivery_date=day, date_to_customer=day)
     return out, None
@@ -480,7 +483,7 @@ class SODetailWindow(CTkToplevel):
         if self.on_change:
             self.on_change()
 
-    def _timeline(self, body, info, title, line):
+    def _timeline(self, body, info, delivery, title, line):
         """ไทม์ไลน์วันส่ง A → B → C (อ่านอย่างเดียว) ; ไม่มีทั้งวันที่ลูกค้าต้องการและรายการ MT = ไม่แสดง"""
         try:
             items = po_delivery.load_so(self.app_container, self.so_number)
@@ -507,9 +510,16 @@ class SODetailWindow(CTkToplevel):
             CTkLabel(frame, text=note, font=CTkFont(size=11), text_color="#6B7280", wraplength=190, justify="left",
                      anchor="w").pack(anchor="w", padx=10, pady=(0, 6))
 
-        if has_wanted:
+        due, due_time, due_flex = delivery_tracking.current_terms({
+            "requested_date": wanted, "date_to_customer": delivery, "delivery_date": None,
+            "requested_time": info["requested_time"] if info is not None else None,
+            "requested_flex_days": info["requested_flex_days"] if info is not None else None})
+        if has_wanted and due == pd.Timestamp(wanted).date():
             terms = requested_terms(wanted, info["requested_time"], info["requested_flex_days"], wanted)
-            box(0, "A · ลูกค้าต้องการ", th_short(pd.Timestamp(wanted)), terms or "-", True)
+            box(0, "A · ลูกค้าต้องการ", th_short(due), terms or "-", True)
+        elif has_wanted:
+            note = f"เลื่อนแล้ว · วันแรก {th_short(pd.Timestamp(wanted))}" + (f" · {due_time} น." if due_time else "")
+            box(0, "A · วันส่งล่าสุด", th_short(due), note, True)
         else:
             box(0, "A · ลูกค้าต้องการ", "—", "SO นี้ไม่ได้ระบุไว้", False)
         for column, (prefix, head) in enumerate((("ready", "B · ผลิตเสร็จ"), ("pickup", "C · รับของ")), start=1):
@@ -523,8 +533,7 @@ class SODetailWindow(CTkToplevel):
 
         if items:
             latest, missing = po_delivery.latest_pickup(items)
-            result = po_delivery.lateness(wanted, info["requested_time"] if info is not None else None,
-                                          info["requested_flex_days"] if info is not None else None, latest, missing)
+            result = po_delivery.lateness(due, due_time, due_flex, latest, missing)
             if result:
                 color, mark = {"late": ("#B91C1C", "⚠ "), "tight": ("#B45309", "⚠ "),
                                "ok": ("#166534", "✓ "), "unknown": ("#6B7280", "• ")}[result[0]]
@@ -537,6 +546,21 @@ class SODetailWindow(CTkToplevel):
                  f"  ·  C {po_delivery.th_date(v['pickup_date'], v['pickup_time'])}"
                  f"  ·  {v['supplier_status'] or 'ยังไม่มีสถานะ'}"
                  + (f"  ·  เช็คล่าสุด {checked:%d/%m %H:%M}" if checked else ""))
+
+    def _reschedule(self, r, info):
+        has = info is not None
+        due, time, _flex = delivery_tracking.current_terms({
+            "requested_date": info["requested_date"] if has else None, "date_to_customer": r["delivery"],
+            "delivery_date": None, "requested_time": info["requested_time"] if has else None,
+            "requested_flex_days": info["requested_flex_days"] if has else None})
+        try:
+            latest, _missing = po_delivery.latest_pickup(po_delivery.load_so(self.app_container, self.so_number))
+        except Exception as e:
+            messagebox.showerror("Error", f"โหลดวันของไม่สำเร็จ: {e}", parent=self)
+            return
+        delivery_tracking.RescheduleWindow(
+            self, self.app_container, {"so_number": self.so_number, "customer_name": r["customer_name"],
+                                       "current": due, "time": time, "latest": latest}, on_saved=self._changed)
 
     def _open_po(self, po_id):
         from history_windows import PurchaseDetailWindow
@@ -595,7 +619,11 @@ class SODetailWindow(CTkToplevel):
             CTkLabel(steps, text=("✓ " if ok else f"{i + 1}. ") + name, corner_radius=6, width=150,
                      fg_color="#DCFCE7" if ok else "#E5E7EB", text_color="#166534" if ok else "#4B5563").pack(side="left", padx=(0, 6))
 
-        self._timeline(body, info, title, line)
+        self._timeline(body, info, r["delivery"], title, line)
+        if delivery_tracking.can_reschedule(role, getattr(self.app_container, "current_user_key", None),
+                                            r["sale_key"], r["status"]):
+            CTkButton(body, text="📅 เลื่อนวันส่ง", width=150, fg_color="#D97706", hover_color="#B45309",
+                      command=lambda: self._reschedule(r, info)).pack(anchor="w", padx=8, pady=(6, 0))
 
         title("ตรวจก่อนดำเนินการ")
         for ok, text in checks_of(r, info):
