@@ -54,3 +54,32 @@ def test_sales_groups_by_urgency():
     assert [group(date(2026, 12, 3)), group(today), group(date(2026, 12, 11)), group(date(2026, 12, 12)), group(None)] == [
         "past", "week", "week", "later", "none"]
     assert dt.days_text(-3) == "เลยมา 3 วัน" and dt.days_text(1) == "พรุ่งนี้" and dt.days_text(16) == "อีก 16 วัน"
+
+
+def test_delivered_so_leaves_the_pending_tiles():
+    today = date(2026, 12, 4)
+    row = {"current": date(2026, 12, 1), "delivered": date(2026, 12, 2), "level": "late", "moved": 1}
+    assert dt.sales_group(row, today) == "done"
+    assert [k for k, _n, _c, f in dt.SALES_TILES if f(row, today)] == ["done"]
+    assert dt.delivery_outcome(date(2026, 12, 2), date(2026, 12, 1)) == ("late", "ส่งช้า 1 วัน")
+    assert dt.delivery_outcome(date(2026, 12, 1), date(2026, 12, 1)) == ("ok", "ส่งตรงนัด")
+    assert dt.delivery_outcome(date(2026, 11, 29), date(2026, 12, 1)) == ("ok", "ส่งก่อนนัด 2 วัน")
+    assert dt.can_confirm("Sale", "S1", "S1", "Paid") and not dt.can_confirm("Sale", "S2", "S1", "PO Sent")
+
+
+def test_date_tiles_add_up_to_the_total():
+    today = date(2026, 12, 4)
+    rows = [{"current": c, "delivered": d, "level": "late", "moved": 1} for c, d in (
+        (date(2026, 12, 1), None), (today, None), (date(2026, 12, 30), None), (None, None), (today, today))]
+    count = {k: sum(f(r, today) for r in rows) for k, _n, _c, f in dt.SALES_TILES}
+    assert count["all"] == sum(count[k] for k in dt.DATE_TILES) == 4
+
+
+def test_purchasing_moves_ignore_first_entry_and_group_one_save():
+    row = lambda field, old, new, at=1: {"field": field, "old_value": old, "new_value": new, "changed_at": at,
+                                         "po_id": 1, "item_key": "A", "reason": "ซัพช้า"}
+    assert dt.purchasing_moves([row("pickup_date", None, "2026-12-05"), row("supplier_status", "x", "ล่าช้า")]) == []
+    moves = dt.purchasing_moves([row("ready_date", "2026-12-04", "2026-12-08", 2),
+                                 row("pickup_date", "2026-12-05", "2026-12-09", 2)])
+    assert len(moves) == 1
+    assert moves[0]["text"] == "รับของ 05/12/69 → 09/12/69, ผลิตเสร็จ 04/12/69 → 08/12/69"

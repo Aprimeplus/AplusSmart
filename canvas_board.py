@@ -81,8 +81,16 @@ class BoardCanvas(tk.Frame):
         else:
             top.unbind_all("<MouseWheel>")
 
+    def _fits(self):
+        """เนื้อหาสั้นกว่าหน้าจอไหม — Tk ยอมให้เลื่อนเกินขอบได้ในกรณีนี้ จึงต้องกันเอง"""
+        region = str(self.canvas.cget("scrollregion")).split()
+        return bool(region) and float(region[3]) <= self.canvas.winfo_height()
+
     def _wheel(self, e):
         try:
+            if self._fits():
+                self.canvas.yview_moveto(0)
+                return
             self.canvas.yview_scroll(int(-1 * (e.delta / 120) * 3), "units")
         except Exception:
             pass
@@ -94,6 +102,8 @@ class BoardCanvas(tk.Frame):
     def set_height(self, h):
         w = self.width
         self.canvas.configure(scrollregion=(0, 0, w, max(h, 1)))
+        if self._fits():                      # กรอง/รีเฟรชจนรายการสั้นลง ต้องกลับไปบนสุด
+            self.canvas.yview_moveto(0)
 
     def wrap_lines(self, txt, font, max_px):
         """ตัดบรรทัดเอง: ตัดที่ช่องว่างก่อน, คำยาวเกินจึงตัดที่ขอบพยัญชนะ (ไม่ตัดระหว่างพยัญชนะกับสระ/วรรณยุกต์)

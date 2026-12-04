@@ -1372,6 +1372,10 @@ class PurchasingScreen(CTkFrame):
         
         self._create_po_form_layout(self.po_pane)
         
+        if self.user_role != "Purchasing Manager":      # ผู้จัดการมีแท็บนี้ที่หน้าหลักของตัวเองแล้ว
+            self.tab_view.add("ติดตามส่งของ")
+            PurchasingTrackingView(self.tab_view.tab("ติดตามส่งของ"), self.app_container).pack(fill="both", expand=True)
+
         self.tab_view.add("Daily Report")
         report_tab = self.tab_view.tab("Daily Report")
         report_tab.grid_columnconfigure(0, weight=1)
@@ -1392,10 +1396,6 @@ class PurchasingScreen(CTkFrame):
         old_tab.grid_rowconfigure(0, weight=1)
         self.daily_report = DailyReportWidget(old_tab, self.app_container)
         self.daily_report.pack(fill="both", expand=True)
-
-        if self.user_role != "Purchasing Manager":      # ผู้จัดการมีแท็บนี้ที่หน้าหลักของตัวเองแล้ว
-            self.tab_view.add("ติดตามส่งของ")
-            PurchasingTrackingView(self.tab_view.tab("ติดตามส่งของ"), self.app_container).pack(fill="both", expand=True)
 
         self.tab_view.add("เทียบราคา (Cost Benchmark)")
         benchmark_tab = self.tab_view.tab("เทียบราคา (Cost Benchmark)")

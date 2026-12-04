@@ -120,3 +120,13 @@ def test_sales_choice_wins_over_po_and_order_pur():
     assert pt(so_type="ผสม (เทรด+สต็อค+สั่งผลิต)") == so.MIXED
     assert pt(so_type="สินค้าเทรด", is_project=True) == so.PROJECT
     assert pt(so_type=None, order_pur="ST") == so.STOCK                   # SO เก่าที่ยังไม่ได้เลือก
+
+
+def test_delivery_alerts_never_show_ok_when_overdue():
+    today = date(2026, 12, 4)
+    level, texts = so.delivery_alerts(None, date(2026, 12, 2), ("late", "รับของช้า"), today)
+    assert level == "late" and len(texts) == 2 and "เลยวันส่งมา 2 วัน" in texts[1]
+    assert so.delivery_alerts(None, date(2026, 12, 2), ("ok", "ทัน"), today)[0] == "late"
+    assert so.delivery_alerts(None, date(2026, 12, 10), None, today)[0] == "plain"
+    assert so.delivery_alerts(None, None, None, today)[0] == "tight"
+    assert so.delivery_alerts(date(2026, 12, 3), date(2026, 12, 2), None, today)[0] == "late"

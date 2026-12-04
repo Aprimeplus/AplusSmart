@@ -354,6 +354,10 @@ class PurchasingManagerScreen(CTkFrame):
         self.manager_view_tab = self.tab_view.add("ภาพรวมและอนุมัติ (Manager View)")
         self.staff_view_tab = self.tab_view.add("สร้าง/แก้ไข PO (Staff View)")
         
+        # --- ติดตามส่งของ: สินค้าสั่งผลิต (MT) ตามซัพ ---
+        delivery_tab = self.tab_view.add("🚚 ติดตามส่งของ")
+        PurchasingTrackingView(delivery_tab, app_container=self.app_container).pack(fill="both", expand=True)
+
         # --- START: เพิ่มแท็บ Master Edit ---
         self.master_edit_tab = self.tab_view.add("ค้นหา & ตีกลับ (Master Edit)")
         self.master_edit_tab.grid_columnconfigure(0, weight=1)
@@ -366,10 +370,6 @@ class PurchasingManagerScreen(CTkFrame):
         self.ssl_tab.grid_rowconfigure(0, weight=1)
         # --- END ---
 
-
-        # --- ติดตามส่งของ: สินค้าสั่งผลิต (MT) ตามซัพ ---
-        delivery_tab = self.tab_view.add("🚚 ติดตามส่งของ")
-        PurchasingTrackingView(delivery_tab, app_container=self.app_container).pack(fill="both", expand=True)
 
         # --- Rejection Dashboard Tab ---
         self.rejection_dashboard_tab = self.tab_view.add("📊 สถิติการตีกลับ")

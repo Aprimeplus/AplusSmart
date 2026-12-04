@@ -447,12 +447,6 @@ def checks_of(r, info):
     """รายการ "ตรวจก่อนดำเนินการ" ของ SO 1 ใบ: [(ผ่านไหม, ข้อความ)]"""
     pay = pay_label(r["required"], r["paid"], r["outstanding"])
     out = [(pay == "ครบ", f"การชำระเงิน: {pay} · ชำระแล้ว {r['paid']:,.2f} จาก {r['required']:,.2f}")]
-    n = int(r["n"])
-    if n == drs.NO_DELIVERY:
-        out.append((False, "ยังไม่ระบุวันส่ง"))
-    else:
-        done = r["status"] in ("PO Sent", "HR Verified", "Paid")
-        out.append((done or n > 1, f"วันส่ง {th_short(r['delivery'])} ({_d_label(n)})"))
     out += [(False, f"{code} {text}") for code, text in r["reasons"]]
     if info is not None and info["ptype"] == UNKNOWN:
         out.append((False, "ยังไม่ทราบประเภทงาน (ยังไม่มีรายการ PO)"))
@@ -463,6 +457,35 @@ NO_PO_ACCESS_ROLES = ("Sale", "Sale Support", "Sales Support", "")     # เซ�
 PO_STATUS_TH = {"Pending Approval": "รออนุมัติ", "Approved": "อนุมัติแล้ว", "Draft": "ร่าง"}
 
 
+BANNER_STYLE = {   # ระดับ → (พื้น, ขอบ, ตัวอักษร)
+    "late": ("#FEE2E2", "#FCA5A5", "#B91C1C"), "tight": ("#FEF3C7", "#FCD34D", "#92400E"),
+    "ok": ("#DCFCE7", "#86EFAC", "#166534"), "plain": ("#FFFFFF", "#E5E7EB", "#374151")}
+ITEM_COLUMNS = (("สินค้า", 300), ("จำนวน", 70), ("ประเภท", 60), ("ผลิตเสร็จ", 100), ("รับของ", 100), ("สถานะซัพ", 100))
+
+
+def delivery_alerts(sent, due, material=None, today=None):
+    """สิ่งที่ต้องรู้เรื่องวันส่ง → (ระดับ "late"/"tight"/"ok"/"plain", [ข้อความ])
+    sent = วันส่งจริง / None ; due = วันนัดล่าสุด ; material = ผลจาก po_delivery.lateness / None"""
+    if sent:
+        level, text = delivery_tracking.delivery_outcome(sent, due)
+        return level or "ok", [f"ส่งแล้วเมื่อ {th_short(sent)} · {text}"]
+    texts, levels = [], []
+    if material:
+        texts.append(material[1])
+        levels.append(material[0])
+    n = delivery_tracking.days_left(due, today)
+    if n is None:
+        texts.append("ยังไม่ระบุวันส่ง")
+        levels.append("tight")
+    elif n < 0:
+        texts.append(f"เลยวันส่งมา {-n} วัน ยังไม่ยืนยันว่าส่งแล้ว")
+        levels.append("late")
+    else:
+        texts.append(f"กำหนดส่ง {th_short(due)} ({delivery_tracking.days_text(n)})")
+    level = next((x for x in ("late", "tight", "ok") if x in levels), "plain")
+    return level, texts
+
+
 class SODetailWindow(CTkToplevel):
     def __init__(self, master, app_container, so_number, on_change=None):
         super().__init__(master)
@@ -470,10 +493,10 @@ class SODetailWindow(CTkToplevel):
         self.so_number = so_number
         self.on_change = on_change              # เรียกหลังอนุมัติ/ตีกลับ/แก้ PO เพื่อให้หน้าที่เปิดมาโหลดข้อมูลใหม่
         self.title(f"รายละเอียด {so_number}")
-        _front(self, master, "760x680")
-        self.body = CTkScrollableFrame(self)
-        self.body.pack(fill="both", expand=True, padx=10, pady=10)
-        CTkButton(self, text="ปิด", width=100, command=self.destroy).pack(pady=(0, 10))
+        _front(self, master, "860x800")
+        self.body = CTkScrollableFrame(self, fg_color="#F3F4F6")
+        self.body.pack(fill="both", expand=True, padx=8, pady=8)
+        CTkButton(self, text="ปิด", width=100, fg_color="gray", command=self.destroy).pack(pady=(0, 8))
         self._build()
 
     def _changed(self):
@@ -483,71 +506,156 @@ class SODetailWindow(CTkToplevel):
         if self.on_change:
             self.on_change()
 
-    def _timeline(self, body, info, delivery, title, line):
-        """ไทม์ไลน์วันส่ง A → B → C (อ่านอย่างเดียว) ; ไม่มีทั้งวันที่ลูกค้าต้องการและรายการ MT = ไม่แสดง"""
-        try:
-            items = po_delivery.load_so(self.app_container, self.so_number)
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-            line(f"โหลดวันของไม่สำเร็จ: {e}", "#B91C1C")
-            return
-        wanted = info["requested_date"] if info is not None else None
-        has_wanted = wanted is not None and not pd.isna(wanted)
-        if not has_wanted and not items:
-            return
-        title("ไทม์ไลน์วันส่ง")
-        boxes = CTkFrame(body, fg_color="transparent")
-        boxes.pack(fill="x", padx=8)
-        boxes.grid_columnconfigure((0, 1, 2), weight=1, uniform="timeline")
+    # ------------------------------------------------------------------ ชิ้นส่วนหน้าจอ
+    def _card(self, border="#E5E7EB", fill="#FFFFFF"):
+        card = CTkFrame(self.body, fg_color=fill, border_width=1, border_color=border, corner_radius=10)
+        card.pack(fill="x", padx=2, pady=(0, 8))
+        return card
 
-        def box(column, head, value, note, filled):
-            frame = CTkFrame(boxes, fg_color="#F0FDF4" if filled else "#F3F4F6", border_width=1,
-                             border_color="#86EFAC" if filled else "#D1D5DB")
-            frame.grid(row=0, column=column, padx=(0, 6), sticky="nsew")
-            CTkLabel(frame, text=head, font=CTkFont(size=12), text_color="#4B5563").pack(anchor="w", padx=10, pady=(6, 0))
-            CTkLabel(frame, text=value, font=CTkFont(size=16, weight="bold")).pack(anchor="w", padx=10)
-            CTkLabel(frame, text=note, font=CTkFont(size=11), text_color="#6B7280", wraplength=190, justify="left",
+    @staticmethod
+    def _line(parent, text, color="#111827", size=13, bold=False, pady=1):
+        CTkLabel(parent, text=text, text_color=color, anchor="w", justify="left", wraplength=780,
+                 font=CTkFont(size=size, weight="bold" if bold else "normal")).pack(anchor="w", padx=14, pady=pady)
+
+    def _title(self, text):
+        CTkLabel(self.body, text=text, font=CTkFont(size=15, weight="bold")).pack(anchor="w", padx=6, pady=(4, 4))
+
+    def _header(self, r, info, ptype):
+        card = self._card()
+        top = CTkFrame(card, fg_color="transparent")
+        top.pack(fill="x", padx=14, pady=(10, 2))
+        CTkLabel(top, text=self.so_number, font=CTkFont(size=20, weight="bold")).pack(side="left")
+        CTkLabel(top, text=f"  {ptype}  ", fg_color=TYPE_STYLE[ptype][0], text_color=TYPE_STYLE[ptype][1],
+                 corner_radius=6).pack(side="left", padx=10)
+        CTkLabel(top, text=f"  {STATUS_TH.get(r['status'], r['status'])}  ", fg_color="#EEF2FF", text_color="#1E3A8A",
+                 corner_radius=6).pack(side="right")
+        self._line(card, clean_text(r["customer_name"]) or "-", size=14, bold=True)
+        about = f"เซลส์ {r['sale_key'] or '-'} · จัดซื้อ {r['pu'] or UNASSIGNED}"
+        if info is not None:
+            about += f" · เปิด SO {th_short(info['bill_date'])} · {info['delivery_type'] or '-'}"
+        self._line(card, about, "#6B7280", 12)
+        done = step_index(r["status"], bool(r["pu"]), bool(r["mp_pending"]))
+        self._line(card, "   ›   ".join(("✓ " if i < done else "○ ") + name for i, name in enumerate(STEPS)),
+                   "#166534" if done == len(STEPS) else "#4B5563", 12, pady=(1, 10))
+
+    def _banner(self, r, info, level, texts, sent, sent_known, role):
+        back, border, fore = BANNER_STYLE[level]
+        card = self._card(border, back)
+        for i, text in enumerate(texts):
+            self._line(card, text, fore, 15 if i == 0 else 13, True, (10 if i == 0 else 0, 0))
+        user = getattr(self.app_container, "current_user_key", None)
+        if not sent_known or not delivery_tracking.can_confirm(role, user, r["sale_key"], r["status"]):
+            CTkFrame(card, height=8, fg_color="transparent").pack(pady=(0, 2))
+            return
+        actions = CTkFrame(card, fg_color="transparent")
+        actions.pack(anchor="w", padx=14, pady=8)
+        if sent:
+            CTkButton(actions, text="ยกเลิกส่งแล้ว", width=130, fg_color="gray",
+                      command=self._undo_delivered).pack(side="left")
+            return
+        CTkButton(actions, text="✓ ส่งแล้ว", width=140, fg_color="#16A34A", hover_color="#15803D",
+                  command=lambda: self._delivery_window(delivery_tracking.DeliveredWindow, r, info)).pack(
+            side="left", padx=(0, 8))
+        if delivery_tracking.can_reschedule(role, user, r["sale_key"], r["status"]):
+            CTkButton(actions, text="📅 เลื่อนวันส่ง", width=150, fg_color="#D97706", hover_color="#B45309",
+                      command=lambda: self._delivery_window(delivery_tracking.RescheduleWindow, r, info)).pack(side="left")
+
+    def _timeline(self, info, due, due_time, sent, items):
+        """นัดส่ง → ผลิตเสร็จ → รับของ → ส่งจริง ; ไม่มีของสั่งผลิต = เหลือนัดส่งกับส่งจริง"""
+        card = self._card()
+        row = CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=8, pady=8)
+        green, red, grey = ("#F0FDF4", "#86EFAC"), ("#FEF2F2", "#FCA5A5"), ("#F3F4F6", "#D1D5DB")
+
+        wanted = info["requested_date"] if info is not None else None
+        note = "-"
+        if wanted is not None and not pd.isna(wanted):
+            if due != pd.Timestamp(wanted).date():
+                note = f"เลื่อนแล้ว · วันแรก {th_short(pd.Timestamp(wanted))}"
+            else:
+                note = requested_terms(wanted, info["requested_time"], info["requested_flex_days"], wanted) or "-"
+        overdue = not sent and due is not None and due < date.today()
+        value = th_short(due) + (f" {due_time}" if due_time else "") if due else "—"
+        boxes = [("นัดส่งลูกค้า", value, note, red if overdue else green if due else grey)]
+        for prefix, head in (("ready", "ผลิตเสร็จ"), ("pickup", "รับของ")) if items else ():
+            latest, missing = po_delivery.latest_pickup(items, prefix)
+            value = th_short(pd.Timestamp(latest[0])) + (f" {latest[1]}" if latest[1] else "") if latest else "—"
+            note = f"ยังไม่ลง {missing} รายการ" if missing else f"ช้าสุดจาก {len(items)} รายการ"
+            after = bool(latest) and due is not None and date.fromisoformat(latest[0]) > due
+            boxes.append((head, value, note, red if after and not sent else grey if missing else green))
+        if sent:
+            boxes.append(("ส่งจริง", th_short(sent["delivered_date"]), f"ยืนยันโดย {sent['confirmed_by'] or '-'}",
+                          red if due and sent["delivered_date"] > due else green))
+        else:
+            boxes.append(("ส่งจริง", "—", "ยังไม่ยืนยัน", grey))
+
+        for i, (head, value, note, (fill, border)) in enumerate(boxes):
+            if i:
+                CTkLabel(row, text="→", text_color="#9CA3AF").grid(row=0, column=i * 2 - 1, padx=2)
+            row.grid_columnconfigure(i * 2, weight=1, uniform="step")
+            box = CTkFrame(row, fg_color=fill, border_width=1, border_color=border)
+            box.grid(row=0, column=i * 2, sticky="nsew")
+            CTkLabel(box, text=head, font=CTkFont(size=12), text_color="#4B5563").pack(anchor="w", padx=10, pady=(6, 0))
+            CTkLabel(box, text=value, font=CTkFont(size=16, weight="bold")).pack(anchor="w", padx=10)
+            CTkLabel(box, text=note, font=CTkFont(size=11), text_color="#6B7280", wraplength=160, justify="left",
                      anchor="w").pack(anchor="w", padx=10, pady=(0, 6))
 
-        due, due_time, due_flex = delivery_tracking.current_terms({
-            "requested_date": wanted, "date_to_customer": delivery, "delivery_date": None,
-            "requested_time": info["requested_time"] if info is not None else None,
-            "requested_flex_days": info["requested_flex_days"] if info is not None else None})
-        if has_wanted and due == pd.Timestamp(wanted).date():
-            terms = requested_terms(wanted, info["requested_time"], info["requested_flex_days"], wanted)
-            box(0, "A · ลูกค้าต้องการ", th_short(due), terms or "-", True)
-        elif has_wanted:
-            note = f"เลื่อนแล้ว · วันแรก {th_short(pd.Timestamp(wanted))}" + (f" · {due_time} น." if due_time else "")
-            box(0, "A · วันส่งล่าสุด", th_short(due), note, True)
+    def _po_card(self, p, lines, values, due, hide_cost, can_open_po):
+        """PO 1 ใบ + รายการสินค้า ; รายการ MT แสดงวันผลิตเสร็จ/รับของ/สถานะซัพ"""
+        waiting = p.status == "Pending Approval"
+        card = self._card("#FDBA74" if waiting else "#E5E7EB")
+        text = f"{p.po_number} · {PO_STATUS_TH.get(p.status, p.status)}"
+        if not hide_cost:
+            text += f" · {clean_text(p.supplier_name) or '-'} · ต้นทุน {float(p.total_cost or 0):,.2f} · {p.user_key or '-'}"
+        if can_open_po:
+            CTkButton(card, text=text, anchor="w", fg_color="#FFF7ED" if waiting else "transparent", text_color="#1D4ED8",
+                      hover_color="#DBEAFE", height=30, font=CTkFont(size=13, weight="bold", underline=True),
+                      command=lambda pid=int(p.id): self._open_po(pid)).pack(fill="x", padx=8, pady=(8, 2))
         else:
-            box(0, "A · ลูกค้าต้องการ", "—", "SO นี้ไม่ได้ระบุไว้", False)
-        for column, (prefix, head) in enumerate((("ready", "B · ผลิตเสร็จ"), ("pickup", "C · รับของ")), start=1):
-            latest, missing = po_delivery.latest_pickup(items, prefix)
-            if not items:
-                box(column, head, "—", "ไม่มีรายการสั่งผลิต (MT) ใน PO", False)
+            self._line(card, text, size=13, bold=True, pady=(8, 2))
+        if not lines:
+            self._line(card, "ไม่มีรายการสินค้า", "#6B7280", 12, pady=(0, 8))
+            return
+        has_mt = any(kind == "MT" for _key, _name, _qty, kind in lines)
+        columns = ITEM_COLUMNS if has_mt else ITEM_COLUMNS[:3]
+        table = CTkFrame(card, fg_color="transparent")
+        table.pack(anchor="w", fill="x", padx=14, pady=(0, 8))
+
+        def cell(row, column, value, color="#111827", bold=False, size=12):
+            CTkLabel(table, text=value, text_color=color, anchor="w", justify="left", wraplength=columns[column][1] - 10,
+                     font=CTkFont(size=size, weight="bold" if bold else "normal")).grid(
+                row=row, column=column, sticky="nw", padx=(0, 8), pady=1)
+
+        for column, (head, width) in enumerate(columns):
+            table.grid_columnconfigure(column, minsize=width)
+            cell(0, column, head, "#6B7280", size=11)
+        checked = []
+        for row, (key, name, qty, kind) in enumerate(lines, start=1):
+            cell(row, 0, name)
+            cell(row, 1, f"{qty:,.2f}")
+            cell(row, 2, kind or "-", "#6B21A8" if kind == "MT" else "#4B5563", kind == "MT")
+            if kind != "MT":
                 continue
-            value = th_short(pd.Timestamp(latest[0])) + (f" {latest[1]}" if latest[1] else "") if latest else "—"
-            note = f"ยังไม่ลง {missing} จาก {len(items)} รายการ" if missing else f"ช้าที่สุดจาก {len(items)} รายการ"
-            box(column, head, value, note, bool(latest) and not missing)
-
-        if items:
-            latest, missing = po_delivery.latest_pickup(items)
-            result = po_delivery.lateness(due, due_time, due_flex, latest, missing)
-            if result:
-                color, mark = {"late": ("#B91C1C", "⚠ "), "tight": ("#B45309", "⚠ "),
-                               "ok": ("#166534", "✓ "), "unknown": ("#6B7280", "• ")}[result[0]]
-                line(mark + result[1], color)
-        for item in items:
+            item = values.get((int(p.id), key), {})
             v = po_delivery.clean(item)
-            checked = item.get("checked_at")
-            line(f"{item['po_number']} · {item.get('product_code') or '-'} {clean_text(item.get('product_name')) or ''} "
-                 f"× {item['quantity']:,.2f}\n     B {po_delivery.th_date(v['ready_date'], v['ready_time'])}"
-                 f"  ·  C {po_delivery.th_date(v['pickup_date'], v['pickup_time'])}"
-                 f"  ·  {v['supplier_status'] or 'ยังไม่มีสถานะ'}"
-                 + (f"  ·  เช็คล่าสุด {checked:%d/%m %H:%M}" if checked else ""))
+            for column, prefix in ((3, "ready"), (4, "pickup")):
+                day = v[f"{prefix}_date"]
+                late = bool(day) and due is not None and date.fromisoformat(day) > due
+                cell(row, column, po_delivery.th_date(day, v[f"{prefix}_time"]), "#B91C1C" if late else "#111827", bool(day))
+            status = v["supplier_status"]
+            cell(row, 5, status or "-", "#B91C1C" if status == "ล่าช้า" else "#111827")
+            if item.get("checked_at"):
+                checked.append(item["checked_at"])
+        if has_mt:
+            self._line(card, f"จัดซื้อเช็คล่าสุด {max(checked):%d/%m %H:%M}" if checked else "จัดซื้อยังไม่เคยเช็คกับซัพ",
+                       "#6B7280", 11, pady=(0, 8))
 
-    def _reschedule(self, r, info):
+    # ------------------------------------------------------------------ ปุ่มกด
+    def _undo_delivered(self):
+        if delivery_tracking.undo_delivered(self.app_container, self.so_number, self):
+            self._changed()
+
+    def _delivery_window(self, window_class, r, info):
         has = info is not None
         due, time, _flex = delivery_tracking.current_terms({
             "requested_date": info["requested_date"] if has else None, "date_to_customer": r["delivery"],
@@ -558,7 +666,7 @@ class SODetailWindow(CTkToplevel):
         except Exception as e:
             messagebox.showerror("Error", f"โหลดวันของไม่สำเร็จ: {e}", parent=self)
             return
-        delivery_tracking.RescheduleWindow(
+        window_class(
             self, self.app_container, {"so_number": self.so_number, "customer_name": r["customer_name"],
                                        "current": due, "time": time, "latest": latest}, on_saved=self._changed)
 
@@ -567,6 +675,7 @@ class SODetailWindow(CTkToplevel):
         PurchaseDetailWindow(master=self, app_container=self.app_container, purchase_id=po_id,
                              on_save_callback=self._changed)
 
+    # ------------------------------------------------------------------ วาดทั้งหน้า
     def _build(self):
         so_number = self.so_number
         body = self.body
@@ -582,72 +691,72 @@ class SODetailWindow(CTkToplevel):
             pos = pd.read_sql_query(
                 f"SELECT id, po_number, supplier_name, status, total_cost, user_key FROM purchase_orders "
                 f"WHERE so_number = %(s)s AND status NOT IN {_DEAD_PO} ORDER BY id", engine, params={"s": so_number})
+            goods = pd.read_sql_query(
+                "SELECT purchase_order_id, product_code, product_name, quantity, status FROM purchase_order_items "
+                "WHERE purchase_order_id = ANY(%(p)s) AND COALESCE(product_code, '') NOT LIKE 'EXP%%' ORDER BY id",
+                engine, params={"p": [int(i) for i in pos["id"]]})
         except Exception as e:
             import traceback
             traceback.print_exc()
-            CTkLabel(body, text=f"โหลดข้อมูลไม่สำเร็จ: {e}", text_color="#B91C1C", wraplength=680).pack(pady=20)
+            CTkLabel(body, text=f"โหลดข้อมูลไม่สำเร็จ: {e}", text_color="#B91C1C", wraplength=780).pack(pady=20)
             return
         if df.empty:
             CTkLabel(body, text=f"ไม่พบ SO {so_number}").pack(pady=20)
             return
         r = df.iloc[0]
         info = info_df.loc[so_number] if so_number in info_df.index else None
-        ptype = info["ptype"] if info is not None else UNKNOWN
+        self._header(r, info, info["ptype"] if info is not None else UNKNOWN)
 
-        def title(text):
-            CTkLabel(body, text=text, font=CTkFont(size=14, weight="bold")).pack(anchor="w", pady=(10, 4))
-
-        def line(text, color="#111827"):
-            CTkLabel(body, text=text, text_color=color, anchor="w", justify="left", wraplength=690).pack(anchor="w", padx=8)
-
-        head = CTkFrame(body, fg_color="transparent")
-        head.pack(fill="x")
-        CTkLabel(head, text=so_number, font=CTkFont(size=20, weight="bold")).pack(side="left")
-        CTkLabel(head, text=f"  {ptype}  ", fg_color=TYPE_STYLE[ptype][0], text_color=TYPE_STYLE[ptype][1],
-                 corner_radius=6).pack(side="left", padx=10)
-        line(clean_text(r["customer_name"]) or "-")
-        line(f"เซลส์ {r['sale_key'] or '-'} · จัดซื้อ {r['pu'] or UNASSIGNED} · {STATUS_TH.get(r['status'], r['status'])}")
-        if info is not None:
-            line(f"วันที่เปิด SO {th_short(info['bill_date'])} · การจัดส่ง {info['delivery_type'] or '-'}")
-
-        title("ขั้นตอน")
-        steps = CTkFrame(body, fg_color="transparent")
-        steps.pack(fill="x", padx=8)
-        done = step_index(r["status"], bool(r["pu"]), bool(r["mp_pending"]))
-        for i, name in enumerate(STEPS):
-            ok = i < done
-            CTkLabel(steps, text=("✓ " if ok else f"{i + 1}. ") + name, corner_radius=6, width=150,
-                     fg_color="#DCFCE7" if ok else "#E5E7EB", text_color="#166534" if ok else "#4B5563").pack(side="left", padx=(0, 6))
-
-        self._timeline(body, info, r["delivery"], title, line)
-        if delivery_tracking.can_reschedule(role, getattr(self.app_container, "current_user_key", None),
-                                            r["sale_key"], r["status"]):
-            CTkButton(body, text="📅 เลื่อนวันส่ง", width=150, fg_color="#D97706", hover_color="#B45309",
-                      command=lambda: self._reschedule(r, info)).pack(anchor="w", padx=8, pady=(6, 0))
-
-        title("ตรวจก่อนดำเนินการ")
+        problem = None
+        try:
+            items = po_delivery.load_so(self.app_container, so_number)
+        except Exception as e:
+            items, problem = [], f"โหลดวันของไม่สำเร็จ: {e}"
+        try:
+            sent, sent_known = delivery_tracking.delivered_info(self.app_container, so_number), True
+        except Exception as e:
+            sent, sent_known, problem = None, False, f"โหลดสถานะส่งของไม่สำเร็จ: {e}"
+        due, due_time, due_flex = delivery_tracking.current_terms({
+            "requested_date": info["requested_date"] if info is not None else None, "date_to_customer": r["delivery"],
+            "delivery_date": None, "requested_time": info["requested_time"] if info is not None else None,
+            "requested_flex_days": info["requested_flex_days"] if info is not None else None})
+        material = None
+        if items:
+            material = po_delivery.lateness(due, due_time, due_flex, *po_delivery.latest_pickup(items))
+        level, texts = delivery_alerts(sent["delivered_date"] if sent else None, due, material)
+        skip = "DL-" if sent else "DL-03" if any("เลยวันส่ง" in t for t in texts) else None
         for ok, text in checks_of(r, info):
-            line(("✓  " if ok else "⚠  ") + text, "#166534" if ok else "#B45309")
+            if not ok and not (skip and text.startswith(skip)):
+                texts.append("⚠ " + text)
+                level = "tight" if level in ("plain", "ok") and not sent else level
+        if problem:
+            texts.append(problem)
+        self._banner(r, info, level, texts, sent, sent_known, role)
+        self._timeline(info, due, due_time, sent, items)
 
-        title("ยอดขาย")
-        pre = float(r["goods"] + r["service"] + r["ship"])
-        line(f"ค่าสินค้า {r['goods']:,.2f} · ค่าบริการ {r['service']:,.2f} · ค่าขนส่ง {r['ship']:,.2f}")
-        line(f"ก่อน VAT {pre:,.2f} · VAT {vat_of(pre, r['required']):,.2f} · รวมสุทธิ {r['required']:,.2f}")
-
-        title(f"ใบสั่งซื้อ ({len(pos)})")
+        self._title(f"ของที่สั่ง · ใบสั่งซื้อ ({len(pos)})")
         if pos.empty:
-            line("ยังไม่มี PO", "#6B7280")
+            self._line(self._card(), "ยังไม่มี PO", "#6B7280", pady=8)
         elif can_open_po:
-            waiting = int((pos["status"] == "Pending Approval").sum())
-            line("กดที่เลข PO / ST / MT เพื่อเปิดดูรายละเอียด" + (" อนุมัติ หรือตีกลับ" if waiting else ""), "#C2410C")
+            CTkLabel(body, text="กดที่เลข PO เพื่อเปิดดูรายละเอียด" +
+                     (" อนุมัติ หรือตีกลับ" if (pos["status"] == "Pending Approval").any() else ""),
+                     text_color="#C2410C", font=CTkFont(size=12)).pack(anchor="w", padx=6, pady=(0, 4))
+        values = {(i["po_id"], i["item_key"]): i for i in items}
+        lines = {}
+        for g in goods.itertuples():                       # SKU ซ้ำในใบเดียวกันรวมเป็นแถวเดียว
+            kind = str(g.status or "").strip()
+            kind = "MT" if kind.upper() == "MT" else kind
+            key = po_delivery.item_key(g.product_code, g.product_name)
+            name = " ".join(x for x in (clean_text(g.product_code), clean_text(g.product_name)) if isinstance(x, str) and x)
+            entry = lines.setdefault(int(g.purchase_order_id), {}).setdefault((key, kind), [key, name, 0.0, kind])
+            entry[2] += 0.0 if pd.isna(g.quantity) else float(g.quantity)
         for p in pos.itertuples():
-            text = f"{p.po_number} · {PO_STATUS_TH.get(p.status, p.status)}"
-            if not hide_cost:
-                text += f" · {clean_text(p.supplier_name) or '-'} · ต้นทุน {float(p.total_cost or 0):,.2f} · {p.user_key or '-'}"
-            if can_open_po:
-                CTkButton(body, text=text, anchor="w", fg_color="#FFF7ED" if p.status == "Pending Approval" else "transparent",
-                          text_color="#1D4ED8", hover_color="#DBEAFE", border_width=1 if p.status == "Pending Approval" else 0,
-                          border_color="#FDBA74", height=30, font=CTkFont(size=12, underline=True),
-                          command=lambda pid=int(p.id): self._open_po(pid)).pack(fill="x", padx=8, pady=1)
-            else:
-                line(text)
+            self._po_card(p, list(lines.get(int(p.id), {}).values()), values, None if sent else due, hide_cost, can_open_po)
+
+        self._title("ยอดขายและการชำระ")
+        card = self._card()
+        pre = float(r["goods"] + r["service"] + r["ship"])
+        self._line(card, f"ค่าสินค้า {r['goods']:,.2f} · ค่าบริการ {r['service']:,.2f} · ค่าขนส่ง {r['ship']:,.2f}", pady=(8, 1))
+        self._line(card, f"ก่อน VAT {pre:,.2f} · VAT {vat_of(pre, r['required']):,.2f} · รวมสุทธิ {r['required']:,.2f}")
+        self._line(card, f"การชำระเงิน: {pay_label(r['required'], r['paid'], r['outstanding'])} · ชำระแล้ว "
+                         f"{r['paid']:,.2f} จาก {r['required']:,.2f}", "#374151", pady=(1, 8))

@@ -19,8 +19,8 @@ NO_STATUS = "-"
 SUPPLIER_STATUSES = ("รอซัพยืนยัน", "ยืนยันแล้ว", "กำลังผลิต", "ผลิตเสร็จ", "รับของแล้ว", "ล่าช้า")
 EDIT_ROLES = ("Purchasing Staff", "Purchasing Manager", "Director")
 FIELDS = ("ready_date", "ready_time", "pickup_date", "pickup_time", "supplier_status")
-FIELD_TH = {"ready_date": "B วันผลิตเสร็จ", "ready_time": "B เวลา", "pickup_date": "C วันรับของ",
-            "pickup_time": "C เวลา", "supplier_status": "สถานะซัพ"}
+FIELD_TH = {"ready_date": "วันผลิตเสร็จ", "ready_time": "เวลาผลิตเสร็จ", "pickup_date": "วันรับของ",
+            "pickup_time": "เวลารับของ", "supplier_status": "สถานะซัพ"}
 
 
 # ----------------------------------------------------------------------------- ฟังก์ชันล้วน (มีเทสต์)
@@ -50,7 +50,7 @@ def clean(values):
 def validate(values):
     """ข้อความผิดพลาดของ 1 รายการ (ผ่าน = None) — กติกา B ≤ C ; เวลาไม่บังคับ"""
     v = clean(values)
-    for prefix, name in (("ready", "B ผลิตเสร็จ"), ("pickup", "C รับของ")):
+    for prefix, name in (("ready", "ผลิตเสร็จ"), ("pickup", "รับของ")):
         time = v[f"{prefix}_time"]
         if time and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", time):
             return f"เวลา {name} '{time}' ไม่ถูกต้อง (ตัวอย่าง 07:00, 13:30)"
@@ -61,7 +61,7 @@ def validate(values):
             v["ready_date"] == v["pickup_date"] and v["ready_time"] and v["pickup_time"]
             and v["ready_time"] > v["pickup_time"])
         if late:
-            return "B ผลิตเสร็จ ต้องไม่ช้ากว่า C รับของ"
+            return "วันผลิตเสร็จ ต้องไม่ช้ากว่าวันรับของ"
     return None
 
 
@@ -156,16 +156,17 @@ def items_for(cur, so_numbers=None):
 
 def notify_sales(cur, po_id, changed, user_key):
     """แจ้งเซลส์เจ้าของ SO เมื่อจัดซื้อเลื่อน/ลบวันที่เคยลงไว้ หรือสถานะเป็น "ล่าช้า"
-    changed = [(ชื่อรายการ, [(ช่อง, เดิม, ใหม่)])] ; ผู้เรียกเป็นคน commit"""
+    changed = [(ชื่อรายการ, [(ช่อง, เดิม, ใหม่)], เหตุผล)] ; ผู้เรียกเป็นคน commit"""
     parts = []
-    for label, changes in changed:
+    for label, changes, reason in changed:
         moved = [f"{FIELD_TH[f]} {th_date(old) if f.endswith('_date') else old} → "
                  f"{(th_date(new) if f.endswith('_date') else new) or '-'}"
                  for f, old, new in changes if f.endswith(("_date", "_time")) and old is not None]
         if any(f == "supplier_status" and new == "ล่าช้า" for f, _old, new in changes):
             moved.append("ซัพแจ้งล่าช้า")
         if moved:
-            parts.append(f"{label}: " + ", ".join(moved))
+            why = f" (เหตุผล: {reason.strip()[:80]})" if reason and reason.strip() else ""
+            parts.append(f"{label}: " + ", ".join(moved) + why)
     if not parts:
         return
     cur.execute("""
@@ -174,7 +175,7 @@ def notify_sales(cur, po_id, changed, user_key):
         FROM purchase_orders p JOIN commissions c ON c.so_number = p.so_number AND c.is_active = 1
         WHERE p.id = %s AND COALESCE(c.sale_key, '') NOT IN ('', %s)
         ORDER BY c.id DESC LIMIT 1
-    """, (" | ".join(parts)[:300], int(po_id), user_key or ""))
+    """, (" | ".join(parts)[:400], int(po_id), user_key or ""))
 
 
 def load(app_container, po_id):
@@ -276,7 +277,7 @@ def save_from_form(cur, po_id, entries, user_key):
             raise ValueError(f"{label}: เปลี่ยนวันที่เคยลงไว้ ต้องใส่เหตุผลที่เลื่อน")
         item = dict(old, po_id=po_id, item_key=e["item_key"], product_code=e.get("product_code"),
                     product_name=e.get("product_name"))
-        changed.append((label, save(cur, item, e["values"], user_key, e.get("reason") or "")))
+        changed.append((label, save(cur, item, e["values"], user_key, e.get("reason") or ""), e.get("reason") or ""))
     notify_sales(cur, po_id, changed, user_key)
 
 
@@ -288,7 +289,7 @@ class InlineDeliveryRow(CTkFrame):
         style = dropdown_style or {}
         self.loaded, self.loaded_key = {}, None
         self.dates = {}
-        for prefix, label in (("ready", "↳ B ผลิตเสร็จ:"), ("pickup", "C รับของ:")):
+        for prefix, label in (("ready", "↳ ผลิตเสร็จ:"), ("pickup", "รับของ:")):
             CTkLabel(self, text=label, text_color="#6B21A8", font=CTkFont(weight="bold")).pack(
                 side="left", padx=(14, 6), pady=4)
             selector = DateSelector(self, dropdown_style=style, allow_empty=True)
@@ -320,7 +321,7 @@ class InlineDeliveryRow(CTkFrame):
         out = {"supplier_status": self.status_var.get()}
         for prefix, (selector, var) in self.dates.items():
             if selector.is_partial():
-                raise ValueError("กรุณาเลือกวันที่ B/C ให้ครบ (วัน เดือน ปี)")
+                raise ValueError("กรุณาเลือกวันผลิตเสร็จ/รับของให้ครบ (วัน เดือน ปี)")
             out[f"{prefix}_date"] = selector.get_date()
             out[f"{prefix}_time"] = _normalize_time(var.get())
         return out
@@ -335,30 +336,46 @@ def _normalize_time(text):
     return CommissionApp._normalize_time(text) or ""
 
 
+FIELD_STYLE = {"fg_color": "#F3F4F6", "text_color": "#111827", "button_color": "#E5E7EB", "button_hover_color": "#D1D5DB"}
+_BANNER = {"late": ("#FEE2E2", "#B91C1C"), "tight": ("#FEF3C7", "#92400E"), "ok": ("#DCFCE7", "#166534"),
+           "unknown": ("#F3F4F6", "#4B5563"), None: ("#F3F4F6", "#4B5563")}
+
+
 class DeliveryUpdateWindow(CTkToplevel):
     def __init__(self, master, app_container, po_id):
         super().__init__(master)
         self.app_container = app_container
         self.po_id = po_id
         self.can_edit = (getattr(app_container, "current_user_role", "") or "") in EDIT_ROLES
-        self.title("📅 อัปเดตวันของ — สินค้าสั่งผลิต (MT)")
-        self.geometry("920x640")
+        self.title("อัปเดตวันของ — สินค้าสั่งผลิต (MT)")
         self.transient(master)
-        self.body = CTkScrollableFrame(self)
-        self.body.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+        self.configure(fg_color="#F3F4F6")
 
-        bottom = CTkFrame(self, fg_color="transparent")
-        bottom.pack(fill="x", padx=10, pady=(0, 10))
-        CTkButton(bottom, text="ปิด", width=90, fg_color="gray", command=self.destroy).pack(side="right")
+        # แถบล่างต้องจัดก่อน เพื่อไม่ให้ถูกดันตกจอเมื่อรายการยาว
+        bottom = CTkFrame(self, fg_color="#FFFFFF", corner_radius=0)
+        bottom.pack(side="bottom", fill="x")
+        buttons = CTkFrame(bottom, fg_color="transparent")
+        buttons.pack(side="bottom", fill="x", padx=16, pady=(6, 12))
+        CTkButton(buttons, text="ปิด", width=90, fg_color="#FFFFFF", text_color="#374151", border_width=1,
+                  border_color="#D1D5DB", hover_color="#F3F4F6", command=self.destroy).pack(side="left")
         if self.can_edit:
-            CTkLabel(bottom, text="เหตุผลที่เลื่อน:").pack(side="left")
-            self.reason_entry = CTkEntry(bottom, width=300, placeholder_text="ต้องกรอกเมื่อเปลี่ยนวันที่เคยลงไว้")
-            self.reason_entry.pack(side="left", padx=8)
-            CTkButton(bottom, text="💾 บันทึก", width=120, fg_color="#16A34A", hover_color="#15803D",
-                      command=self._save).pack(side="left")
-            CTkButton(bottom, text="✓ เช็คแล้ว ไม่เปลี่ยน", width=160, command=self._checked_only).pack(side="left", padx=8)
+            CTkButton(buttons, text="บันทึก", width=140, height=34, fg_color="#16A34A", hover_color="#15803D",
+                      font=CTkFont(size=14, weight="bold"), command=self._save).pack(side="right")
+            CTkButton(buttons, text="เช็คกับซัพแล้ว ไม่เปลี่ยน", width=190, height=34, fg_color="#FFFFFF",
+                      text_color="#1D4ED8", border_width=1, border_color="#93C5FD", hover_color="#EFF6FF",
+                      command=self._checked_only).pack(side="right", padx=8)
+            reason = CTkFrame(bottom, fg_color="transparent")
+            reason.pack(side="top", fill="x", padx=16, pady=(10, 0))
+            CTkLabel(reason, text="เหตุผลที่เลื่อน (ต้องกรอกเมื่อเปลี่ยนวันที่เคยลงไว้)", font=CTkFont(size=12),
+                     text_color="#4B5563").pack(anchor="w")
+            self.reason_entry = CTkEntry(reason, height=34)
+            self.reason_entry.pack(fill="x")
+
+        self.body = CTkScrollableFrame(self, fg_color="#F3F4F6")
+        self.body.pack(fill="both", expand=True, padx=8, pady=(8, 4))
         self.rows = []
-        self._build()
+        count = self._build()
+        self.geometry(f"780x{min(800, 340 + 150 * max(count, 1))}")
         self.after(150, self._focus)
 
     def _focus(self):
@@ -367,71 +384,102 @@ class DeliveryUpdateWindow(CTkToplevel):
             self.focus_force()
             self.grab_set()
 
+    def _card(self, border="#E5E7EB", fill="#FFFFFF"):
+        card = CTkFrame(self.body, fg_color=fill, border_width=1, border_color=border, corner_radius=10)
+        card.pack(fill="x", padx=2, pady=(0, 8))
+        return card
+
     def _build(self):
+        """วาดหัวเรื่องและรายการ ; คืนจำนวนรายการ"""
         for child in self.body.winfo_children():
             child.destroy()
         self.rows = []
         try:
             items, so_items = load(self.app_container, self.po_id)
+            if items:
+                import delivery_tracking                # import ตอนใช้ กันวนกัน
+                so = delivery_tracking.so_summary(self.app_container, items[0]["so_number"])
         except Exception as e:
-            CTkLabel(self.body, text=f"โหลดข้อมูลไม่สำเร็จ: {e}", text_color="#B91C1C", wraplength=840).pack(pady=20)
-            return
+            CTkLabel(self.body, text=f"โหลดข้อมูลไม่สำเร็จ: {e}", text_color="#B91C1C", wraplength=720).pack(pady=20)
+            return 0
         if not items:
             CTkLabel(self.body, text="PO ใบนี้ไม่มีรายการสถานะ MT").pack(pady=20)
-            return
-        head = items[0]
-        CTkLabel(self.body, text=f"{head['po_number']} · SO {head['so_number']} · {head['supplier_name'] or '-'}",
-                 font=CTkFont(size=16, weight="bold")).pack(anchor="w", padx=6)
-        latest, missing = latest_pickup(so_items)
-        text = "วันของพร้อมทั้ง SO (C ที่ช้าที่สุด): " + (th_date(*latest) if latest else "ยังไม่มี")
-        if missing:
-            text += f" · ยังไม่ลง C อีก {missing} รายการ"
-        CTkLabel(self.body, text=text, text_color="#B45309" if missing else "#166534").pack(anchor="w", padx=6, pady=(0, 6))
+            return 0
+        self._header(items[0], so_items, so)
         for item in items:
-            self._card(item)
+            self._item(item, so["due"])
+        return len(items)
 
-    def _card(self, item):
-        card = CTkFrame(self.body, border_width=1, border_color="#D8B4FE")
-        card.pack(fill="x", padx=4, pady=5)
-        card.grid_columnconfigure(1, weight=1)
-        name = f"{item.get('product_code') or '-'}  {item.get('product_name') or ''}"
-        CTkLabel(card, text=f"{name}  × {item['quantity']:,.2f}", font=CTkFont(size=14, weight="bold"),
-                 text_color="#6B21A8", anchor="w", wraplength=830, justify="left").grid(
-            row=0, column=0, columnspan=2, padx=12, pady=(8, 2), sticky="w")
+    def _header(self, head, so_items, so):
+        card = self._card()
+        card.grid_columnconfigure(0, weight=1)
+        CTkLabel(card, text=f"{head['po_number']}  ·  {head['supplier_name'] or '-'}", anchor="w",
+                 font=CTkFont(size=17, weight="bold")).grid(row=0, column=0, padx=14, pady=(10, 0), sticky="w")
+        CTkLabel(card, text=f"{head['so_number']} · {so['customer'] or '-'} · เซลส์ {so['sale_key'] or '-'}",
+                 text_color="#6B7280", font=CTkFont(size=12), anchor="w", wraplength=500, justify="left").grid(
+            row=1, column=0, padx=14, pady=(0, 10), sticky="w")
+        due = CTkFrame(card, fg_color="transparent")
+        due.grid(row=0, column=1, rowspan=2, padx=14, pady=8, sticky="e")
+        CTkLabel(due, text="นัดส่งลูกค้า", text_color="#6B7280", font=CTkFont(size=12)).pack(anchor="e")
+        CTkLabel(due, text=th_date(so["due"], so["time"] or None), font=CTkFont(size=20, weight="bold")).pack(anchor="e")
+
+        latest, missing = latest_pickup(so_items)
+        if so["delivered"]:
+            level, text = "ok", f"SO นี้ส่งลูกค้าแล้วเมื่อ {th_date(so['delivered'])}"
+        else:
+            result = lateness(so["due"], so["time"], so["flex"], latest, missing)
+            level, text = result if result else (None, "SO นี้ยังไม่ระบุวันส่ง")
+            if latest:
+                text += f"  (ของทั้ง SO พร้อมช้าสุด {th_date(*latest)})"
+        back, fore = _BANNER[level]
+        banner = self._card(back, back)
+        CTkLabel(banner, text=text, text_color=fore, font=CTkFont(size=13, weight="bold"), wraplength=720,
+                 justify="left").pack(anchor="w", padx=14, pady=8)
+
+    def _item(self, item, due):
+        card = self._card()
+        card.grid_columnconfigure((0, 1, 2), weight=1)
+        name = f"{item.get('product_code') or '-'}  {item.get('product_name') or ''}  × {item['quantity']:,.2f}"
+        CTkLabel(card, text=name, font=CTkFont(size=14, weight="bold"), anchor="w", wraplength=720, justify="left").grid(
+            row=0, column=0, columnspan=3, padx=14, pady=(10, 0), sticky="w")
         checked = item.get("checked_at")
-        CTkLabel(card, text="เช็คล่าสุด: " + (f"{checked:%d/%m %H:%M} โดย {item.get('checked_by') or '-'}"
-                                             if checked else "ยังไม่เคย"),
-                 font=CTkFont(size=12), text_color="gray45").grid(row=1, column=0, columnspan=2, padx=12, sticky="w")
+        CTkLabel(card, text="เช็คกับซัพล่าสุด: " + (f"{checked:%d/%m %H:%M} โดย {item.get('checked_by') or '-'}"
+                                                   if checked else "ยังไม่เคย"),
+                 font=CTkFont(size=11), text_color="#6B7280").grid(row=1, column=0, columnspan=3, padx=14, sticky="w")
         current = clean(item)
         widgets = {}
-        for r, (prefix, label) in enumerate((("ready", "B ผลิตเสร็จ:"), ("pickup", "C รับของ:")), start=2):
-            CTkLabel(card, text=label, width=110, anchor="w").grid(row=r, column=0, padx=12, pady=3, sticky="w")
+        for column, (prefix, label) in enumerate((("ready", "ผลิตเสร็จ"), ("pickup", "รับของ"))):
+            CTkLabel(card, text=label, font=CTkFont(size=12, weight="bold"), text_color="#374151").grid(
+                row=2, column=column, padx=14, pady=(8, 2), sticky="w")
             day, time = current[f"{prefix}_date"], current[f"{prefix}_time"]
             if not self.can_edit:
-                CTkLabel(card, text=th_date(day, time)).grid(row=r, column=1, sticky="w", pady=3)
+                CTkLabel(card, text=th_date(day, time), font=CTkFont(size=15)).grid(
+                    row=3, column=column, padx=14, pady=(0, 12), sticky="w")
                 continue
-            line = CTkFrame(card, fg_color="transparent")
-            line.grid(row=r, column=1, sticky="w", pady=3)
-            selector = DateSelector(line, allow_empty=True)
-            selector.pack(side="left")
+            selector = DateSelector(card, dropdown_style=FIELD_STYLE, allow_empty=True)
+            selector.grid(row=3, column=column, padx=14, sticky="w")
             if day:
                 selector.set_date(datetime.strptime(day, "%Y-%m-%d"))
+            line = CTkFrame(card, fg_color="transparent")
+            line.grid(row=4, column=column, padx=14, pady=(4, 12), sticky="w")
             var = tk.StringVar(value=time or "")
+            CTkLabel(line, text="เวลา", font=CTkFont(size=12), text_color="#6B7280").pack(side="left", padx=(0, 6))
             entry = CTkEntry(line, textvariable=var, width=70, justify="center")
-            entry.pack(side="left", padx=(12, 4))
+            entry.pack(side="left")
             for event in ("<FocusOut>", "<Return>"):
                 entry.bind(event, lambda _e, v=var: v.set(_normalize_time(v.get())))
-            CTkLabel(line, text="น. (ไม่บังคับ)", font=CTkFont(size=12), text_color="gray45").pack(side="left")
+            CTkLabel(line, text="น. (ไม่บังคับ)", font=CTkFont(size=11), text_color="#9CA3AF").pack(side="left", padx=4)
             widgets[prefix] = (selector, var)
-        CTkLabel(card, text="สถานะซัพ:", width=110, anchor="w").grid(row=4, column=0, padx=12, pady=(3, 10), sticky="w")
+        CTkLabel(card, text="สถานะซัพ", font=CTkFont(size=12, weight="bold"), text_color="#374151").grid(
+            row=2, column=2, padx=14, pady=(8, 2), sticky="w")
         status = current["supplier_status"] or NO_STATUS
         if self.can_edit:
             widgets["status"] = tk.StringVar(value=status)
-            CTkOptionMenu(card, variable=widgets["status"], values=[NO_STATUS, *SUPPLIER_STATUSES], width=180).grid(
-                row=4, column=1, sticky="w", pady=(3, 10))
+            CTkOptionMenu(card, variable=widgets["status"], values=[NO_STATUS, *SUPPLIER_STATUSES], width=160,
+                          **FIELD_STYLE).grid(row=3, column=2, padx=14, sticky="w")
             self.rows.append((item, widgets))
         else:
-            CTkLabel(card, text=status).grid(row=4, column=1, sticky="w", pady=(3, 10))
+            CTkLabel(card, text=status, font=CTkFont(size=15)).grid(row=3, column=2, padx=14, pady=(0, 12), sticky="w")
 
     def _form_values(self, widgets):
         values = {"supplier_status": widgets["status"].get()}
@@ -448,7 +496,7 @@ class DeliveryUpdateWindow(CTkToplevel):
         try:
             with conn.cursor() as cur:
                 changed = [(item.get("product_code") or item.get("product_name"),
-                            save(cur, item, values, self.app_container.current_user_key, reason))
+                            save(cur, item, values, self.app_container.current_user_key, reason), reason)
                            for item, values in jobs]
                 notify_sales(cur, self.po_id, changed, self.app_container.current_user_key)
             conn.commit()
