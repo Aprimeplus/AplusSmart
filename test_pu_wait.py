@@ -29,7 +29,7 @@ def test_level_rules_stock_trade_one_day_mto_two_days():
 
 
 def test_enrich_uses_type_and_reports_days_over():
-    df = pd.DataFrame({"ptype": ["Stock", "Trade", "MTO", "MTO", "ไม่ทราบ"],
+    df = pd.DataFrame({"ptype": ["Stock", "Trade", "MT", "MT", "ไม่ทราบ"],
                        "bill_date": [date(2026, 12, 4), date(2026, 12, 7), date(2026, 12, 4), date(2026, 12, 7), None]})
     out = pw.enrich(df, RULES, [], date(2026, 12, 9))
     assert list(out["age"][:4]) == [4, 2, 4, 2] and pd.isna(out["age"].iloc[4])
@@ -44,4 +44,13 @@ def test_enrich_empty_frame():
 
 
 def test_rule_text_groups_equal_days():
-    assert pw.rule_text(RULES) == "Stock/Trade ≤ 1 วัน · MTO ≤ 2 วัน"
+    assert pw.rule_text(RULES) == "Stock/Trade ≤ 1 วัน · MT ≤ 2 วัน"
+
+
+def test_saved_sla_under_old_name_mto_still_applies(monkeypatch):
+    def rules_from(rows):
+        monkeypatch.setattr(pw.pd, "read_sql_query", lambda *a, **k: pd.DataFrame(rows, columns=["order_type", "sla_days"]))
+        return pw.load_rules(None)
+
+    assert rules_from([("MTO", 5)])["MT"] == 5
+    assert rules_from([("MTO", 5), ("MT", 3)])["MT"] == 3

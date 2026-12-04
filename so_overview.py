@@ -17,7 +17,7 @@ import po_delivery
 from canvas_board import clean_text
 from daily_report_purchasing import _d_label, UNASSIGNED
 
-MTO, PROJECT, TRADE, MIXED, STOCK, UNKNOWN = "MTO", "โครงการ", "Trade", "ผสม", "Stock", "ไม่ทราบ"
+MTO, PROJECT, TRADE, MIXED, STOCK, UNKNOWN = "MT", "โครงการ", "Trade", "ผสม", "Stock", "ไม่ทราบ"
 TYPE_ORDER = [MTO, PROJECT, TRADE, MIXED, STOCK, UNKNOWN]          # ลำดับการเรียงบนกระดาน
 TYPE_STYLE = {MTO: ("#F3E8FF", "#6B21A8"), PROJECT: ("#DBEAFE", "#1D4ED8"), TRADE: ("#FFEDD5", "#C2410C"),
               MIXED: ("#FEF3C7", "#92400E"), STOCK: ("#DCFCE7", "#166534"), UNKNOWN: ("#E5E7EB", "#4B5563")}
@@ -37,13 +37,13 @@ def type_from_choice(value):
 
 
 def product_type(lot_type=None, warehouses=(), order_pur=None, is_project=False, so_type=None, item_statuses=()):
-    """ประเภทงานของ SO 1 ใบ — ลำดับ: MTO > โครงการ > ประเภทที่เซลส์เลือกใน SO > รหัสคลังใน PO > Order Pur
-    MTO = เซลส์/Lot ระบุสั่งผลิต หรือจัดซื้อตั้งสถานะรายการใน PO เป็น MT (ยกเว้นเซลส์เลือก "ผสม" ไว้แล้ว)
+    """ประเภทงานของ SO 1 ใบ — ลำดับ: MT > โครงการ > ประเภทที่เซลส์เลือกใน SO > รหัสคลังใน PO > Order Pur
+    MT = เซลส์/Lot ระบุสั่งผลิต หรือจัดซื้อตั้งสถานะรายการใน PO เป็น MT (ยกเว้นเซลส์เลือก "ผสม" ไว้แล้ว)
     (SO เก่าที่ยังไม่ได้เลือกประเภท จะดูจาก PO / Order Pur เหมือนเดิม)"""
     chosen = type_from_choice(so_type)
     made_to_order = chosen != MIXED and any(str(s).strip().upper() == "MT" for s in item_statuses or ())
     if chosen == MTO or type_from_choice(lot_type) == MTO or made_to_order:
-        # lot แบบ "ผสม (…+สั่งผลิต)" ให้ผลเป็นผสม ไม่ใช่ MTO (type_from_choice ตรวจคำว่าผสมก่อน)
+        # lot แบบ "ผสม (…+สั่งผลิต)" ให้ผลเป็นผสม ไม่ใช่ MT (type_from_choice ตรวจคำว่าผสมก่อน)
         return MTO
     if is_project:
         return PROJECT

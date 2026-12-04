@@ -2476,7 +2476,7 @@ class CommissionApp(CTkFrame):
         
         self.credit_term_var.set(credit_term)
 
-    SO_TYPE_CHOICES = (("STOCK", "สินค้าสต็อค"), ("TRADE", "สินค้าเทรด"), ("MTO", "สินค้าสั่งผลิต"),
+    SO_TYPE_CHOICES = (("STOCK", "สินค้าสต็อค"), ("TRADE", "สินค้าเทรด"), ("MT", "สินค้าสั่งผลิต"),
                        ("ผสม", "ผสม (เทรด+สต็อค+สั่งผลิต)"))
 
     def _paint_so_type_buttons(self):
@@ -3629,7 +3629,7 @@ class CommissionApp(CTkFrame):
             return False,"กรุณากรอกข้อมูลในช่อง 'Order Pur' (ในส่วนรายละเอียดการขาย) ก่อนทำการบันทึก"
 
         if not data.get("so_product_type"):
-            return False, "กรุณาเลือก 'ประเภท SO' (STOCK / TRADE / MTO / ผสม) ในส่วนรายละเอียดการขาย ก่อนทำการบันทึก"
+            return False, "กรุณาเลือก 'ประเภท SO' (STOCK / TRADE / MT / ผสม) ในส่วนรายละเอียดการขาย ก่อนทำการบันทึก"
 
         if not data.get("requested_date"):
             return False, "กรุณาเลือก 'วันที่ลูกค้าต้องการ' (กล่องการจัดส่ง หัวข้อกำหนดวันส่ง) ก่อนทำการบันทึก"

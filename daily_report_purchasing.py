@@ -26,8 +26,8 @@ AUTO_REFRESH_MS = 5 * 60 * 1000       # รีเฟรชอัตโนมั�
 UNASSIGNED = "ยังไม่มีผู้รับ"
 ALL_OPEN = "ไม่กรองวันที่"                         # ค่าเริ่มต้น: เห็นทุกงานบนกระดาน
 BOARD_DATE_BASIS = {"วันเปิด SO": "bill_date", "วันส่ง": "delivery", "วันเปิด PO": "first_po"}
-# กลุ่มเรียงการ์ด: MTO/โครงการ → Trade/ผสม (รวมที่ยังไม่ทราบ กันงานด่วนจมล่าง) → Stock
-TYPE_SORT = {"MTO": 0, "โครงการ": 0, "Trade": 1, "ผสม": 1, "ไม่ทราบ": 1, "Stock": 2}
+# กลุ่มเรียงการ์ด: MT/โครงการ → Trade/ผสม (รวมที่ยังไม่ทราบ กันงานด่วนจมล่าง) → Stock
+TYPE_SORT = {"MT": 0, "โครงการ": 0, "Trade": 1, "ผสม": 1, "ไม่ทราบ": 1, "Stock": 2}
 
 COLS = [
     ("wait", "รอจัดซื้อรับงาน", "#B45309"),
@@ -143,7 +143,7 @@ class PurchasingDailyBoard(CTkFrame):
         CTkLabel(choices, text="ประเภทงาน:", text_color="#6B7280").pack(side="left", padx=(0, 6))
         self.type_var = tk.StringVar(value="ทั้งหมด")
         CTkOptionMenu(choices, variable=self.type_var, width=130,
-                      values=["ทั้งหมด", "MTO", "โครงการ", "Trade", "ผสม", "Stock", "ไม่ทราบ"],
+                      values=["ทั้งหมด", "MT", "โครงการ", "Trade", "ผสม", "Stock", "ไม่ทราบ"],
                       command=lambda _v: self.render()).pack(side="left")
         CTkLabel(choices, text="กรองวันที่ตาม:", text_color="#6B7280").pack(side="left", padx=(18, 6))
         self.basis_var = tk.StringVar(value=ALL_OPEN)

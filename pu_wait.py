@@ -3,17 +3,17 @@
 #
 # กติกาตามที่ PM สั่ง (มติ 2 ธ.ค. 2569):
 #   อายุงาน = จำนวนวันทำงาน นับจากวันเปิด SO (bill_date) ถึงวันนี้ ; วันเปิด SO เอง = D+0
-#   SLA ตามประเภทงาน (ตั้งค่าได้ ตาราง pu_wait_sla): Stock 1 วัน · Trade 1 วัน · MTO 2 วัน
+#   SLA ตามประเภทงาน (ตั้งค่าได้ ตาราง pu_wait_sla): Stock 1 วัน · Trade 1 วัน · MT 2 วัน
 #   อายุ > SLA → ป้ายสีแดง D+2, D+3 … ; อายุ = SLA → ส้ม (วันสุดท้ายที่ยังทัน) ; น้อยกว่า → เทา
-# ค่าที่ PM ไม่ได้ระบุ (ให้ยืนยัน): โครงการ = 2 วัน (เหมือน MTO) · ผสม / ไม่ทราบ = 1 วัน (เหมือน Trade)
+# ค่าที่ PM ไม่ได้ระบุ (ให้ยืนยัน): โครงการ = 2 วัน (เหมือน MT) · ผสม / ไม่ทราบ = 1 วัน (เหมือน Trade)
 # วันทำงาน = จันทร์–เสาร์ ไม่รวมวันหยุดบริษัท (ตาราง company_holidays) เหมือนที่หน้าผู้บริหารใช้
 from datetime import timedelta
 
 import pandas as pd
 
 WORK_WEEKDAYS = (0, 1, 2, 3, 4, 5)
-TYPES = ["Stock", "Trade", "MTO", "โครงการ", "ผสม", "ไม่ทราบ"]
-DEFAULT_SLA = {"Stock": 1, "Trade": 1, "MTO": 2, "โครงการ": 2, "ผสม": 1, "ไม่ทราบ": 1}
+TYPES = ["Stock", "Trade", "MT", "โครงการ", "ผสม", "ไม่ทราบ"]
+DEFAULT_SLA = {"Stock": 1, "Trade": 1, "MT": 2, "โครงการ": 2, "ผสม": 1, "ไม่ทราบ": 1}
 TABLE = "pu_wait_sla"
 EDIT_ROLES = ("Director", "Purchasing Manager", "Sales Manager")
 MAX_DAYS = 30
@@ -34,7 +34,10 @@ def load_rules(engine):
     rules = dict(DEFAULT_SLA)
     try:
         df = pd.read_sql_query(f"SELECT order_type, sla_days FROM {TABLE}", engine)
-        for t, d in zip(df["order_type"], df["sla_days"]):
+        saved = dict(zip(df["order_type"], df["sla_days"]))
+        if "MTO" in saved:                       # ชื่อเดิมของ MT — ค่าที่เคยตั้งไว้ต้องไม่หาย
+            saved.setdefault("MT", saved["MTO"])
+        for t, d in saved.items():
             if t in rules:
                 rules[t] = int(d)
     except Exception:
@@ -138,9 +141,9 @@ def load_wait(engine, today, holidays=None, rules=None):
 
 
 def rule_text(rules):
-    """ข้อความสรุปกติกา เช่น 'Stock/Trade ≤ 1 วัน · MTO ≤ 2 วัน'"""
+    """ข้อความสรุปกติกา เช่น 'Stock/Trade ≤ 1 วัน · MT ≤ 2 วัน'"""
     groups = {}
-    for t in ("Stock", "Trade", "MTO"):
+    for t in ("Stock", "Trade", "MT"):
         groups.setdefault(rules[t], []).append(t)
     return " · ".join(f"{'/'.join(ts)} ≤ {d} วัน" for d, ts in sorted(groups.items()))
 
